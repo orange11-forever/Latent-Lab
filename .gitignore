@@ -1,0 +1,18 @@
+# Virtual environments & dependencies
+.venv/
+frontend/node_modules/
+
+# Built frontend assets (rebuilt via npm run build)
+latentlab/web/
+
+# Local experiment data & SQLite index
+data/
+
+# Python cache & build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.pytest_tmp/

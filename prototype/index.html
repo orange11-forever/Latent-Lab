@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Latent Lab · 页面原型</title>
+<style>
+:root{
+  --bg:#0d1117;--panel:#151b23;--panel2:#1b222c;--border:#262e3a;--text:#d7dee8;--muted:#8a95a5;--dim:#5b6676;
+  --ollama:#4c9aff;--torch:#ff9f43;--ok:#3fcf8e;--warn:#f5c04a;--bad:#ff5d6c;
+  --r1:#36c5a0;--r2:#ff6b8b;--r3:#b18cff;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:13px/1.5 "Microsoft YaHei UI","Segoe UI",sans-serif;height:100vh;overflow:hidden}
+.app{display:grid;grid-template-columns:200px 1fr;grid-template-rows:48px 1fr;height:100vh}
+.top{grid-column:1/3;display:flex;align-items:center;gap:18px;padding:0 16px;border-bottom:1px solid var(--border);background:#10151c}
+.logo{font-weight:700;font-size:15px;letter-spacing:.5px;width:170px}
+.logo b{color:var(--ollama)}.logo i{color:var(--torch);font-style:normal}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border:1px solid var(--border);border-radius:99px;background:var(--panel);font-size:12px;color:var(--muted)}
+.pill strong{color:var(--text);font-weight:600}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+.spacer{flex:1}
+.btn{padding:5px 12px;border-radius:6px;border:1px solid var(--border);background:var(--panel2);color:var(--text);font-size:12px;cursor:pointer}
+.btn.primary{background:#2563eb;border-color:#2563eb}
+.side{border-right:1px solid var(--border);padding:12px 8px;background:#10151c}
+.side a{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:6px;color:var(--muted);text-decoration:none;margin-bottom:2px}
+.side a.on{background:var(--panel2);color:var(--text)}
+.side a:hover{color:var(--text)}
+.side .sec{font-size:11px;color:var(--dim);padding:14px 10px 6px}
+.tag{font-size:10px;padding:1px 6px;border-radius:4px;border:1px solid var(--border);color:var(--muted)}
+.main{overflow:auto;padding:16px 18px}
+.page{display:none}.page.on{display:block}
+h1{font-size:17px;font-weight:600;margin-bottom:2px}
+.sub{color:var(--muted);font-size:12px;margin-bottom:14px}
+.grid{display:grid;gap:14px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 14px;min-width:0}
+.card h3{font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.card h3 .r{margin-left:auto;font-weight:400}
+.src{display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:1px 7px;border-radius:4px;font-weight:600}
+.src.o{background:rgba(76,154,255,.14);color:var(--ollama)}
+.src.p{background:rgba(255,159,67,.14);color:var(--torch)}
+.prov{margin-top:8px;padding-top:7px;border-top:1px dashed var(--border);font-size:11px;color:var(--dim);display:flex;flex-wrap:wrap;gap:4px 14px}
+.prov b{color:var(--muted);font-weight:500}
+.kv{display:grid;grid-template-columns:1fr auto auto;gap:6px 10px;font-size:12px;align-items:center}
+.kv .k{color:var(--muted)}.kv .v{font-variant-numeric:tabular-nums;text-align:right;font-weight:600}
+.kv .m{font-size:10px;color:var(--dim);text-align:right}
+.na{color:var(--dim)!important;font-weight:400!important;font-style:italic}
+.gen{background:#0f141b;border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-size:13px;line-height:1.75;min-height:150px}
+.gen .prompt{color:var(--muted);border-bottom:1px solid var(--border);padding-bottom:6px;margin-bottom:6px}
+.cursor{display:inline-block;width:7px;height:15px;background:var(--ollama);vertical-align:-2px;animation:b 1s steps(1) infinite}
+@keyframes b{50%{opacity:0}}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th{color:var(--dim);font-weight:500;text-align:left;padding:6px 8px;border-bottom:1px solid var(--border)}
+td{padding:7px 8px;border-bottom:1px solid #1e252f}
+td.num{text-align:right;font-variant-numeric:tabular-nums}
+tr.diff td{background:rgba(245,192,74,.08)}
+tr.diff td:first-child{box-shadow:inset 3px 0 var(--warn)}
+.status{display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:1px 8px;border-radius:99px}
+.s-run{background:rgba(63,207,142,.12);color:var(--ok)}
+.s-fail{background:rgba(255,93,108,.12);color:var(--bad)}
+.s-done{background:rgba(138,149,165,.14);color:var(--muted)}
+.c-yes{color:var(--ok)}.c-no{color:var(--bad)}.c-wait{color:var(--warn)}
+.legend{display:flex;gap:14px;font-size:11px;color:var(--muted);flex-wrap:wrap}
+.legend span{display:inline-flex;align-items:center;gap:5px}
+.legend i{width:12px;height:3px;border-radius:2px;display:inline-block}
+.note{font-size:12px;padding:8px 12px;border-radius:8px;border:1px solid;display:flex;gap:8px;align-items:flex-start}
+.note.warn{border-color:rgba(245,192,74,.35);background:rgba(245,192,74,.07);color:#e9cf8a}
+.note.info{border-color:rgba(76,154,255,.35);background:rgba(76,154,255,.07);color:#a9c9f5}
+.note.ok{border-color:rgba(63,207,142,.35);background:rgba(63,207,142,.07);color:#9fe3c2}
+.q{border:1px solid var(--border);border-radius:8px;padding:10px 12px;background:var(--panel2);margin-bottom:8px}
+.q .t{font-weight:600;margin-bottom:3px}
+.q .meta{font-size:11px;color:var(--muted);display:flex;gap:10px;align-items:center}
+.tokens{display:flex;flex-wrap:wrap;gap:4px}
+.tok{padding:3px 7px;border-radius:5px;border:1px solid var(--border);background:var(--panel2);font-family:Consolas,monospace;font-size:12px;cursor:pointer}
+.tok.sel{border-color:var(--torch);background:rgba(255,159,67,.18);color:#ffd2a6}
+.sel-row{display:flex;gap:8px;align-items:center;font-size:12px;color:var(--muted)}
+select{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:3px 6px;font-size:12px}
+.hgrid{display:grid;grid-template-columns:repeat(8,1fr);gap:3px}
+.hgrid div{aspect-ratio:1;border-radius:3px;font-size:9px;display:flex;align-items:flex-end;justify-content:flex-end;padding:2px;color:rgba(255,255,255,.55)}
+.hgrid div.sel{outline:2px solid var(--torch)}
+svg text{font-family:"Segoe UI","Microsoft YaHei UI",sans-serif}
+.input{display:flex;gap:8px}
+.input textarea{flex:1;background:#0f141b;border:1px solid var(--border);border-radius:8px;color:var(--text);padding:8px 10px;font:inherit;resize:none;height:56px}
+.mini{font-size:11px;color:var(--muted)}
+.big{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
+.stats4{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.stat{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:8px 10px}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="logo">Latent <b>La</b><i>b</i></div>
+    <span class="pill"><span class="dot" style="background:var(--ok)"></span>Ollama 已连接 <strong>localhost:11434</strong></span>
+    <span class="pill">当前模型 <select><option>qwen3:4b</option><option>qwen3.5</option></select> <span class="src o">Ollama</span></span>
+    <span class="pill">PyTorch <strong>cuda · RTX 5060</strong> 显存 <strong>3.1 / 8 GB</strong></span>
+    <div class="spacer"></div>
+    <button class="btn">＋ 新问题</button>
+    <button class="btn primary">▶ 新运行</button>
+  </header>
+  <nav class="side">
+    <a href="#dashboard" data-p="dashboard">◫ 仪表盘</a>
+    <a href="#question" data-p="question">？ 问题与实验</a>
+    <div class="sec">对照</div>
+    <a href="#ollama" data-p="ollama">⏱ 推理耗时对照 <span class="src o" style="margin-left:auto">O</span></a>
+    <a href="#train" data-p="train">📉 训练曲线对照 <span class="src p" style="margin-left:auto">P</span></a>
+    <div class="sec">模型内部</div>
+    <a href="#attention" data-p="attention">▦ 注意力 <span class="tag" style="margin-left:auto">v2</span></a>
+  </nav>
+
+  <main class="main">
+  <!-- ================= 仪表盘 ================= -->
+  <section class="page" id="p-dashboard">
+    <h1>仪表盘</h1>
+    <div class="sub">正在进行的运行、实时曲线和最近的实验 · 2026-11-28 15:32</div>
+    <div class="grid" style="grid-template-columns:1.25fr 1fr;">
+      <div class="card">
+        <h3><span class="src o">Ollama</span> 推理 · qwen3:4b <span class="r"><span class="status s-run">● 生成中</span></span></h3>
+        <div class="gen">
+          <div class="prompt">提示词：用三句话解释为什么天空是蓝色的。</div>
+          阳光由不同波长的光组成，进入大气层后会与空气分子发生碰撞。波长较短的蓝光比红光更容易被散射，这种现象叫瑞利散射。因此我们从各个方向看到的天空，大部分都是被散射开的蓝光<span class="cursor"></span>
+        </div>
+        <div class="grid" style="grid-template-columns:1fr 1fr;margin-top:10px">
+          <div>
+            <div class="mini" style="margin-bottom:4px">工作台计时（实时）</div>
+            <div class="kv">
+              <span class="k">首 token 延迟</span><span class="v">0.19 s</span><span class="m">客户端测得</span>
+              <span class="k">已收到 token</span><span class="v">87</span><span class="m">客户端计数</span>
+              <span class="k">当前速度</span><span class="v">53.8 tok/s</span><span class="m">客户端测得</span>
+            </div>
+          </div>
+          <div>
+            <div class="mini" style="margin-bottom:4px">Ollama 报告（生成结束后提供）</div>
+            <div class="kv">
+              <span class="k">模型加载</span><span class="v na">等待中…</span><span class="m">服务端</span>
+              <span class="k">输入 token / 耗时</span><span class="v na">等待中…</span><span class="m">服务端</span>
+              <span class="k">输出 token / 耗时</span><span class="v na">等待中…</span><span class="m">服务端</span>
+            </div>
+          </div>
+        </div>
+        <div style="margin-top:10px" id="tokrate"></div>
+        <div class="prov"><b>来源</b> Ollama 0.40.18 <b>模型</b> qwen3:4b (digest a3de86…) <b>运行</b> run-0142 <b>温度</b> 0.7</div>
+      </div>
+
+      <div class="card">
+        <h3><span class="src p">PyTorch</span> 训练 · 字符级 Transformer <span class="r"><span class="status s-run">● 训练中 · 步 1460 / 3000</span></span></h3>
+        <div class="legend" style="margin-bottom:4px"><span><i style="background:var(--r2)"></i>loss · lr=1e-2（本次）</span><span><i style="background:var(--r1);opacity:.6"></i>lr=1e-3（参考：run-0137）</span></div>
+        <div id="dashLoss"></div>
+        <div class="grid" style="grid-template-columns:1fr 1fr;gap:10px;margin-top:4px">
+          <div class="stat"><div class="mini">当前 loss</div><div class="big" style="color:var(--r2)">1.84</div></div>
+          <div class="stat"><div class="mini">梯度范数（整体）</div><div class="big">2.37</div></div>
+        </div>
+        <div id="dashGrad" style="margin-top:6px"></div>
+        <div class="prov"><b>来源</b> PyTorch 2.x · cuda <b>模型</b> char-tf-1.2M <b>数据</b> 唐诗 (sha 9f1c…) <b>运行</b> run-0143 <b>心跳</b> 1 秒前</div>
+      </div>
+    </div>
+
+    <div class="grid" style="grid-template-columns:1.25fr 1fr;margin-top:14px">
+      <div class="card">
+        <h3>最近的问题 <span class="r mini">按更新时间</span></h3>
+        <div class="q"><div class="t">学习率 1e-2 会比 1e-3 更早震荡吗？</div>
+          <div class="meta"><span class="src p">PyTorch</span><span>3 次运行</span><span>变量：学习率</span><span class="c-wait" style="margin-left:auto">● 进行中</span></div></div>
+        <div class="q"><div class="t">长输入会让时间主要花在处理输入上吗？</div>
+          <div class="meta"><span class="src o">Ollama</span><span>2 次运行</span><span>变量：提示词长度</span><span class="c-no" style="margin-left:auto">✕ 不支持猜想</span></div></div>
+        <div class="q"><div class="t">温度升高会让生成变慢吗？</div>
+          <div class="meta"><span class="src o">Ollama</span><span>1 次运行</span><span>变量：温度</span><span class="c-wait" style="margin-left:auto">● 待验证（缺对照组）</span></div></div>
+      </div>
+      <div class="card">
+        <h3>运行记录</h3>
+        <table>
+          <tr><th>运行</th><th>来源</th><th>说明</th><th>状态</th></tr>
+          <tr><td>run-0143</td><td><span class="src p">P</span></td><td>lr=1e-2</td><td><span class="status s-run">训练中</span></td></tr>
+          <tr><td>run-0142</td><td><span class="src o">O</span></td><td>天空为什么是蓝色</td><td><span class="status s-run">生成中</span></td></tr>
+          <tr><td>run-0141</td><td><span class="src p">P</span></td><td>lr=3e-2</td><td><span class="status s-fail">失败 · 步 812 出现 NaN</span></td></tr>
+          <tr><td>run-0139</td><td><span class="src o">O</span></td><td>长文 2,840 tok</td><td><span class="status s-done">完成</span></td></tr>
+          <tr><td>run-0138</td><td><span class="src o">O</span></td><td>短文 28 tok</td><td><span class="status s-done">完成</span></td></tr>
+          <tr><td>run-0137</td><td><span class="src p">P</span></td><td>lr=1e-3</td><td><span class="status s-done">完成</span></td></tr>
+        </table>
+        <div class="mini" style="margin-top:6px">run-0141 已失败，但前 812 步的数据已经保存，仍可查看和对照。</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 问题页 ================= -->
+  <section class="page" id="p-question">
+    <h1>学习率 1e-2 会比 1e-3 更早震荡吗？</h1>
+    <div class="sub">问题 Q-007 · 创建于 11-27 · <span class="src p">PyTorch</span> 训练实验</div>
+    <div class="grid" style="grid-template-columns:1fr 1.4fr">
+      <div class="card">
+        <h3>实验设定</h3>
+        <div class="kv" style="grid-template-columns:90px 1fr">
+          <span class="k">我的猜想</span><span>学习率调大后，loss 前期下降更快，但大约 1000 步后会开始明显震荡。</span>
+          <span class="k">改变的条件</span><span><b style="color:var(--warn)">学习率</b>：1e-3 / 1e-2 / 3e-2</span>
+          <span class="k">保持不变</span><span>模型 char-tf-1.2M · 数据 唐诗 · batch 64 · 序列长度 128 · 种子 42 · 3000 步 · AdamW</span>
+          <span class="k">采集内容</span><span>loss、整体与各层梯度范数（每 10 步），参数更新幅度（每 50 步），快照（开始 / 最优 / 发散 / 结束）</span>
+        </div>
+        <h3 style="margin-top:14px">结论</h3>
+        <div class="note warn">● 进行中：run-0143 尚未跑完。目前 1e-2 在约 1100 步后开始震荡，初步支持猜想。</div>
+        <textarea style="margin-top:8px;width:100%;height:60px;background:#0f141b;border:1px solid var(--border);border-radius:8px;color:var(--muted);padding:8px;font:inherit" placeholder="跑完后在这里写结论：支持 / 不支持 / 说不清 + 理由"></textarea>
+      </div>
+      <div class="card">
+        <h3>这个问题下的运行</h3>
+        <table>
+          <tr><th>运行</th><th>学习率</th><th>状态</th><th class="num">最终 loss</th><th class="num">最低 loss</th><th class="num">梯度范数峰值</th></tr>
+          <tr><td><span style="color:var(--r1)">■</span> run-0137</td><td>1e-3</td><td><span class="status s-done">完成</span></td><td class="num">1.62</td><td class="num">1.60</td><td class="num">3.1</td></tr>
+          <tr><td><span style="color:var(--r2)">■</span> run-0143</td><td>1e-2</td><td><span class="status s-run">步 1460</span></td><td class="num na">—</td><td class="num">1.71</td><td class="num">9.8</td></tr>
+          <tr><td><span style="color:var(--r3)">■</span> run-0141</td><td>3e-2</td><td><span class="status s-fail">失败 · 步 812</span></td><td class="num na" title="训练在步 812 出现 NaN">不可用：训练中断</td><td class="num">2.05</td><td class="num">412.0</td></tr>
+        </table>
+        <div style="margin-top:12px" id="qLoss"></div>
+        <div class="legend"><span><i style="background:var(--r1)"></i>1e-3</span><span><i style="background:var(--r2)"></i>1e-2</span><span><i style="background:var(--r3)"></i>3e-2（步 812 中断）</span></div>
+        <div style="margin-top:10px;display:flex;gap:8px"><a class="btn" href="#train">打开对照视图 →</a><button class="btn">＋ 再加一次运行（只改学习率）</button></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= Ollama 对照 ================= -->
+  <section class="page" id="p-ollama">
+    <h1>推理耗时对照：短文 vs 长文</h1>
+    <div class="sub">问题：长输入会让时间主要花在处理输入上吗？ · <span class="src o">Ollama</span> · run-0138 vs run-0139</div>
+    <div class="grid" style="grid-template-columns:1fr 1fr">
+      <div class="card">
+        <h3>配置差异 <span class="r"><span class="status s-done" style="color:var(--ok)">✓ 单变量对照</span></span></h3>
+        <table>
+          <tr><th>项目</th><th>run-0138</th><th>run-0139</th></tr>
+          <tr><td>模型</td><td>qwen3:4b (a3de86…)</td><td>qwen3:4b (a3de86…)</td></tr>
+          <tr class="diff"><td>提示词</td><td>短文 · 28 token</td><td>长文 · 2,840 token</td></tr>
+          <tr><td>温度 / top_p / 种子</td><td>0.7 / 0.9 / 42</td><td>0.7 / 0.9 / 42</td></tr>
+          <tr><td>上下文长度</td><td>8192</td><td>8192</td></tr>
+          <tr><td>模型是否已加载</td><td>是（热启动）</td><td>是（热启动）</td></tr>
+        </table>
+        <div class="note info" style="margin-top:10px">两次运行时模型都已加载，加载耗时不会干扰比较。如果其中一次是冷启动，这里会给出提醒。</div>
+      </div>
+      <div class="card">
+        <h3>时间花在哪里 <span class="r legend"><span><i style="background:#6b7a90;height:8px"></i>加载</span><span><i style="background:#4c9aff;height:8px"></i>处理输入</span><span><i style="background:#9b7bff;height:8px"></i>生成输出</span></span></h3>
+        <div id="stack"></div>
+        <div class="note ok" style="margin-top:6px">长文的输入是短文的 101 倍，处理输入的耗时从 0.04 s 增加到 1.62 s，但仍只占总耗时的 26%。在这个长度范围内，时间主要花在生成输出上，<b>不支持</b>原来的猜想。</div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h3>逐项统计</h3>
+      <table>
+        <tr><th>指标</th><th class="num">run-0138 短文</th><th class="num">run-0139 长文</th><th>出处</th></tr>
+        <tr><td>模型加载 load_duration</td><td class="num">0.08 s</td><td class="num">0.09 s</td><td><span class="src o">Ollama 报告</span></td></tr>
+        <tr><td>输入 token prompt_eval_count</td><td class="num">28</td><td class="num">2,840</td><td><span class="src o">Ollama 报告</span></td></tr>
+        <tr><td>处理输入 prompt_eval_duration</td><td class="num">0.04 s</td><td class="num">1.62 s</td><td><span class="src o">Ollama 报告</span></td></tr>
+        <tr><td>输入处理速度</td><td class="num">700 tok/s</td><td class="num">1,753 tok/s</td><td class="mini">由上两行计算</td></tr>
+        <tr><td>输出 token eval_count</td><td class="num">212</td><td class="num">236</td><td><span class="src o">Ollama 报告</span></td></tr>
+        <tr><td>生成输出 eval_duration</td><td class="num">3.93 s</td><td class="num">4.63 s</td><td><span class="src o">Ollama 报告</span></td></tr>
+        <tr><td>生成速度</td><td class="num">53.9 tok/s</td><td class="num">51.0 tok/s</td><td class="mini">由上两行计算</td></tr>
+        <tr><td>首 token 延迟</td><td class="num">0.19 s</td><td class="num">1.78 s</td><td class="mini">工作台测得（含本地网络与调度）</td></tr>
+        <tr><td>注意力 / 层激活</td><td class="num na" colspan="2" style="text-align:center">不可用：Ollama 接口不提供模型内部数据</td><td class="mini">—</td></tr>
+      </table>
+      <div class="prov"><b>来源</b> Ollama 0.40.18 · localhost <b>模型</b> qwen3:4b (a3de86…) <b>运行</b> run-0138, run-0139 <b>采集</b> /api/generate 流式 + 结束统计</div>
+    </div>
+  </section>
+
+  <!-- ================= 训练对照 ================= -->
+  <section class="page" id="p-train">
+    <h1>训练曲线对照：只改学习率</h1>
+    <div class="sub">问题：学习率 1e-2 会比 1e-3 更早震荡吗？ · <span class="src p">PyTorch</span> · run-0137 vs run-0143 vs run-0141</div>
+    <div class="grid" style="grid-template-columns:2fr 1fr">
+      <div class="card">
+        <h3>Loss <span class="r legend"><span><i style="background:var(--r1)"></i>lr=1e-3</span><span><i style="background:var(--r2)"></i>lr=1e-2</span><span><i style="background:var(--r3)"></i>lr=3e-2（中断）</span></span></h3>
+        <div id="tLoss"></div>
+        <div class="mini">◆ 已保存的快照，点击可查看当时的参数状态</div>
+      </div>
+      <div class="card">
+        <h3>配置差异 <span class="r"><span class="status s-done" style="color:var(--ok)">✓ 单变量</span></span></h3>
+        <table>
+          <tr><th>项目</th><th>0137</th><th>0143</th><th>0141</th></tr>
+          <tr class="diff"><td>学习率</td><td>1e-3</td><td>1e-2</td><td>3e-2</td></tr>
+          <tr><td>模型</td><td colspan="3">char-tf-1.2M</td></tr>
+          <tr><td>数据</td><td colspan="3">唐诗 sha 9f1c…</td></tr>
+          <tr><td>batch / 序列长度</td><td colspan="3">64 / 128</td></tr>
+          <tr><td>优化器</td><td colspan="3">AdamW wd=0.01</td></tr>
+          <tr><td>种子</td><td colspan="3">42</td></tr>
+          <tr><td>设备</td><td colspan="3">cuda · RTX 5060</td></tr>
+        </table>
+        <div class="note warn" style="margin-top:10px">run-0141 在步 812 出现 NaN，已中断。前 812 步的数据完整保存。</div>
+      </div>
+    </div>
+    <div class="grid" style="grid-template-columns:1fr 1fr;margin-top:14px">
+      <div class="card">
+        <h3>梯度范数（整体，对数坐标）</h3>
+        <div id="tGrad"></div>
+      </div>
+      <div class="card">
+        <h3>各层梯度范数 · run-0143 <span class="r mini">颜色越亮，梯度越大</span></h3>
+        <div id="layerHeat"></div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="prov" style="border:0;margin:0;padding:0"><b>来源</b> PyTorch 2.x + cu128 · 本机 <b>模型</b> char-tf-1.2M（4 层 · 4 头 · d=128） <b>运行</b> run-0137 / 0143 / 0141 <b>采集</b> 每 10 步记录 loss 和梯度范数，每 50 步记录参数更新幅度</div>
+    </div>
+  </section>
+
+  <!-- ================= 注意力 ================= -->
+  <section class="page" id="p-attention">
+    <h1>注意力：某个 token 在看哪里 <span class="tag">v2 预览</span></h1>
+    <div class="sub"><span class="src p">PyTorch</span> 推理运行 run-0150 · Qwen2.5-0.5B-Instruct（HF 权重 @ 7ae557…） · 这是一次独立的 PyTorch 运行</div>
+    <div class="note info" style="margin-bottom:12px">这张图来自 PyTorch 运行 run-0150。即使提示词和 Ollama 运行 run-0142 相同，它也<b>不是</b> Ollama 那次运行的内部状态。两次运行的模型权重格式和运行环境都不同。</div>
+    <div class="card" style="margin-bottom:14px">
+      <div class="sel-row" style="margin-bottom:8px">点击 token 作为查询位置：</div>
+      <div class="tokens" id="toks"></div>
+    </div>
+    <div class="grid" style="grid-template-columns:1.2fr 1fr">
+      <div class="card">
+        <h3>注意力热力图 <span class="r sel-row">层 <select><option>12 / 24</option></select> 头 <select><option>5 / 14</option></select></span></h3>
+        <div id="attn"></div>
+      </div>
+      <div class="card">
+        <h3>「蓝色」分配给各 token 的权重 · 层 12 头 5</h3>
+        <div id="attnBar"></div>
+        <h3 style="margin-top:14px">层 12 的 14 个头 · 对「蓝色」的注意力熵 <span class="r mini">越暗越集中</span></h3>
+        <div class="hgrid" id="heads" style="grid-template-columns:repeat(14,1fr)"></div>
+        <div class="note warn" style="margin-top:12px">热力图展示的是注意力权重的分布，不能单凭它断言模型为什么给出某个答案。</div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="prov" style="border:0;margin:0;padding:0"><b>来源</b> PyTorch 2.x + transformers · eager attention <b>模型</b> Qwen2.5-0.5B-Instruct @7ae557 <b>运行</b> run-0150 <b>采集</b> output_attentions，全部 24 层 × 14 头，float16 快照</div>
+    </div>
+  </section>
+  </main>
+</div>
+
+<script>
+// ---------- utilities ----------
+function rng(s){return function(){s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const NS='http://www.w3.org/2000/svg';
+function svg(w,h){const s=document.createElementNS(NS,'svg');s.setAttribute('viewBox',`0 0 ${w} ${h}`);s.setAttribute('width','100%');return s}
+function el(p,tag,a,txt){const e=document.createElementNS(NS,tag);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;p.appendChild(e);return e}
+function nice(v){return Math.abs(v)>=100?v.toFixed(0):Math.abs(v)>=10?v.toFixed(0):v.toFixed(1)}
+
+function line(id,series,o={}){
+  const W=o.w||640,H=o.h||220,m={l:40,r:12,t:10,b:24};
+  const s=svg(W,H);
+  const all=series.flatMap(x=>x.data);
+  const xmin=o.xmin??0,xmax=o.xmax??Math.max(...all.map(d=>d[0]));
+  const tf=o.log?Math.log10:(v=>v);
+  let ymin=o.ymin??Math.min(...all.map(d=>d[1])),ymax=o.ymax??Math.max(...all.map(d=>d[1]));
+  ymin=tf(ymin);ymax=tf(ymax);
+  const X=v=>m.l+(v-xmin)/(xmax-xmin)*(W-m.l-m.r),Y=v=>H-m.b-(tf(v)-ymin)/(ymax-ymin)*(H-m.t-m.b);
+  const yt=o.log?[0.5,1,2,5,10,20,50,100,200,500].filter(v=>tf(v)>=ymin&&tf(v)<=ymax):[...Array(5)].map((_,i)=>Math.pow(10,0)*0+ (ymin+(ymax-ymin)*i/4));
+  yt.forEach(v=>{const y=Y(v);el(s,'line',{x1:m.l,x2:W-m.r,y1:y,y2:y,stroke:'#212833'});el(s,'text',{x:m.l-6,y:y+3,'text-anchor':'end','font-size':10,fill:'#5b6676'},nice(v))});
+  for(let i=0;i<=5;i++){const v=xmin+(xmax-xmin)*i/5;el(s,'text',{x:X(v),y:H-8,'text-anchor':'middle','font-size':10,fill:'#5b6676'},Math.round(v))}
+  if(o.xlabel)el(s,'text',{x:W-m.r,y:H-8,'text-anchor':'end','font-size':10,fill:'#5b6676'},o.xlabel);
+  (o.bands||[]).forEach(b=>{el(s,'rect',{x:X(b[0]),y:m.t,width:X(b[1])-X(b[0]),height:H-m.t-m.b,fill:b[2]})});
+  series.forEach(sr=>{
+    const d=sr.data.map((p,i)=>(i?'L':'M')+X(p[0]).toFixed(1)+','+Y(p[1]).toFixed(1)).join('');
+    el(s,'path',{d,fill:'none',stroke:sr.color,'stroke-width':sr.w||1.6,opacity:sr.op||1,'stroke-dasharray':sr.dash||''});
+    (sr.marks||[]).forEach(mk=>{const p=sr.data.reduce((a,b)=>Math.abs(b[0]-mk)<Math.abs(a[0]-mk)?b:a);
+      el(s,'path',{d:`M${X(p[0])},${Y(p[1])-6}l5,6l-5,6l-5,-6z`,fill:sr.color,stroke:'#0d1117','stroke-width':1.5})});
+    if(sr.end){const p=sr.data[sr.data.length-1];el(s,'circle',{cx:X(p[0]),cy:Y(p[1]),r:4,fill:'none',stroke:sr.color,'stroke-width':2});
+      el(s,'text',{x:X(p[0])+6,y:Y(p[1])-6,'font-size':10,fill:sr.color},sr.end)}
+  });
+  (o.vlines||[]).forEach(v=>{el(s,'line',{x1:X(v[0]),x2:X(v[0]),y1:m.t,y2:H-m.b,stroke:v[1],'stroke-dasharray':'3 3'});el(s,'text',{x:X(v[0])+4,y:m.t+10,'font-size':10,fill:v[1]},v[2])});
+  document.getElementById(id).appendChild(s);
+}
+
+// ---------- synthetic data (prototype only) ----------
+const R=rng(7);
+function loss(lr,n,seed){const r=rng(seed);const out=[];
+  for(let t=0;t<=n;t+=10){let v;
+    if(lr==1)v=2.9*Math.exp(-t/650)+1.6+(r()-.5)*.06;
+    if(lr==2){v=2.9*Math.exp(-t/170)+1.68+(r()-.5)*.08;if(t>1050)v+=Math.abs(Math.sin(t/37))*.32*(t-1050)/600+(r()-.5)*.12}
+    if(lr==3){v=2.9*Math.exp(-t/90)+1.95+(r()-.5)*.2+(t>600?(t-600)/60*.15*r():0);if(t>780)v+=(t-780)*.08}
+    out.push([t,v])}return out}
+function grad(lr,n,seed){const r=rng(seed);const out=[];
+  for(let t=0;t<=n;t+=10){let v;
+    if(lr==1)v=1.2+2*Math.exp(-t/300)+r()*.4;
+    if(lr==2){v=1.6+3*Math.exp(-t/200)+r()*.6;if(t>1050)v*=1+Math.abs(Math.sin(t/37))*2.5*(t-1050)/400}
+    if(lr==3){v=2.5+r()*2;if(t>600)v*=Math.exp((t-600)/40)}
+    out.push([t,Math.min(v,420)])}return out}
+const L1=loss(1,3000,1),L2=loss(2,1460,2),L3=loss(3,812,3);
+const G1=grad(1,3000,4),G2=grad(2,1460,5),G3=grad(3,812,6);
+
+// dashboard
+(function(){const r=rng(11);const d=[];for(let i=0;i<87;i++)d.push([i,i<1?0:52+(r()-.5)*8]);
+  line('tokrate',[{data:d.slice(1),color:'#4c9aff'}],{h:70,w:640,ymin:30,ymax:70,xlabel:'token 序号 → 瞬时速度 tok/s'})})();
+line('dashLoss',[{data:L1.filter(p=>p[0]<=1800),color:'#36c5a0',op:.45,dash:'4 3'},{data:L2,color:'#ff6b8b',w:2,end:'1.84'}],{h:180,w:520,xmax:1800,ymin:1.4,ymax:4.6,xlabel:'步'});
+line('dashGrad',[{data:G2,color:'#c8d1dc',w:1.3}],{h:70,w:520,xmax:1800,log:true,ymin:1,ymax:20,xlabel:'梯度范数'});
+// question
+line('qLoss',[{data:L1,color:'#36c5a0'},{data:L2,color:'#ff6b8b'},{data:L3,color:'#b18cff',end:'NaN @812'}],{h:200,w:640,xmax:3000,ymin:1.4,ymax:5,xlabel:'步'});
+// train compare
+line('tLoss',[{data:L1,color:'#36c5a0',marks:[0,2960,3000]},{data:L2,color:'#ff6b8b',w:1.8,marks:[0,610],end:'进行中 1460'},{data:L3,color:'#b18cff',marks:[0,800],end:'NaN @812'}],
+  {h:290,w:820,xmax:3000,ymin:1.4,ymax:5,xlabel:'训练步',bands:[[1050,1460,'rgba(255,107,139,.07)']],vlines:[[1050,'#ff6b8b','1e-2 开始震荡 ≈1050']]});
+line('tGrad',[{data:G1,color:'#36c5a0'},{data:G2,color:'#ff6b8b'},{data:G3,color:'#b18cff',end:'爆炸'}],{h:200,w:620,xmax:3000,log:true,ymin:.8,ymax:500,xlabel:'训练步'});
+
+// layer heat
+(function(){const layers=['embed','L0.attn','L0.mlp','L1.attn','L1.mlp','L2.attn','L2.mlp','L3.attn','L3.mlp','head'];
+  const W=620,H=210,ml=62,cols=73;const s=svg(W,H);const r=rng(21);
+  const cw=(W-ml-10)/cols,ch=(H-24)/layers.length;
+  layers.forEach((n,li)=>{el(s,'text',{x:ml-6,y:li*ch+ch/2+4,'text-anchor':'end','font-size':10,fill:'#8a95a5'},n);
+    for(let c=0;c<cols;c++){const t=c*20;let v=.25+.5*Math.exp(-t/250)+r()*.12;if(t>1050)v+=Math.abs(Math.sin(t/37))*(li>6?.6:.35)*(t-1050)/400;v=Math.min(v,1);
+      const col=`hsl(${260-v*230},80%,${12+v*50}%)`;el(s,'rect',{x:ml+c*cw,y:li*ch,width:cw+.3,height:ch-1,fill:col})}});
+  [0,500,1000,1460].forEach(t=>el(s,'text',{x:ml+t/20*cw,y:H-6,'font-size':10,fill:'#5b6676'},t));
+  document.getElementById('layerHeat').appendChild(s)})();
+
+// attention
+const toks=['<|im_start|>','user','\\n','用','三','句话','解释','为什么','天空','是','蓝色','的','。','<|im_end|>'];
+const SEL=10;
+document.getElementById('toks').innerHTML=toks.map((t,i)=>`<span class="tok ${i==SEL?'sel':''}">${t}</span>`).join('');
+(function(){const n=toks.length,r=rng(31);const M=[];
+  for(let i=0;i<n;i++){const row=[];let sum=0;for(let j=0;j<n;j++){let v=0;if(j<=i){v=r()*.3+(j==0?2.2:0)+(j==i?.8:0)+(i==SEL&&j==8?2.6:0)+(i==SEL&&j==7?.9:0)+(j==i-1?.6:0)}row.push(v);sum+=v}M.push(row.map(v=>v/sum))}
+  const W=600,ml=88,mt=8,cs=(W-ml-10)/n,H=mt+n*cs+80;const s=svg(W,H);
+  for(let i=0;i<n;i++){el(s,'text',{x:ml-6,y:mt+i*cs+cs/2+4,'text-anchor':'end','font-size':10,fill:i==SEL?'#ffb36b':'#8a95a5','font-weight':i==SEL?700:400},toks[i]);
+    for(let j=0;j<n;j++){const v=M[i][j];const masked=j>i;
+      el(s,'rect',{x:ml+j*cs,y:mt+i*cs,width:cs-1.5,height:cs-1.5,rx:2,fill:masked?'#121820':`rgba(255,159,67,${.06+Math.pow(v,.6)*.94})`});
+      if(!masked&&v>.08)el(s,'text',{x:ml+j*cs+cs/2,y:mt+i*cs+cs/2+3,'text-anchor':'middle','font-size':9,fill:'#1b1206'},v.toFixed(2))}}
+  el(s,'rect',{x:ml-2,y:mt+SEL*cs-1.5,width:n*cs+2,height:cs+1.5,fill:'none',stroke:'#ffb36b','stroke-width':1.5,rx:3});
+  for(let j=0;j<n;j++){const g=el(s,'text',{x:0,y:0,'font-size':10,fill:'#8a95a5','text-anchor':'end',transform:`translate(${ml+j*cs+cs/2+3},${mt+n*cs+8}) rotate(-50)`},toks[j])}
+  el(s,'text',{x:ml,y:H-4,'font-size':10,fill:'#5b6676'},'行：查询 token（正在看的位置）· 列：被看的 token · 灰色：因果遮罩，看不到后面的 token');
+  document.getElementById('attn').appendChild(s);
+  // bars
+  const row=M[SEL].slice(0,SEL+1).map((v,j)=>[toks[j],v]);const b=svg(420,row.length*22+6);
+  row.forEach(([t,v],k)=>{el(b,'text',{x:84,y:k*22+15,'text-anchor':'end','font-size':11,fill:'#c3ccd8'},t);
+    el(b,'rect',{x:90,y:k*22+4,width:Math.max(2,v*280/0.45),height:14,rx:3,fill:'rgba(255,159,67,.75)'});
+    el(b,'text',{x:96+v*280/0.45,y:k*22+15,'font-size':10,fill:'#8a95a5'},(v*100).toFixed(1)+'%')});
+  document.getElementById('attnBar').appendChild(b);
+  const hr=rng(41);document.getElementById('heads').innerHTML=[...Array(14)].map((_,h)=>{const e=h==5?.2:.3+hr()*.7;return `<div class="${h==5?'sel':''}" style="background:hsl(28,85%,${10+e*45}%)">${h}</div>`}).join('');
+})();
+
+// routing
+function route(){const p=(location.hash||'#dashboard').slice(1);
+  document.querySelectorAll('.page').forEach(x=>x.classList.toggle('on',x.id=='p-'+p));
+  document.querySelectorAll('.side a').forEach(a=>a.classList.toggle('on',a.dataset.p==p))}
+addEventListener('hashchange',route);route();
+</script>
+</body>
+</html>
