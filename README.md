@@ -2,6 +2,9 @@
   <img src="assets/logo.svg" alt="Latent Lab Logo" width="760" />
 
   <p style="margin-top: 12px;">
+    <a href="https://github.com/orange11-forever/Latent-Lab/actions/workflows/ci.yml">
+      <img src="https://github.com/orange11-forever/Latent-Lab/actions/workflows/ci.yml/badge.svg" alt="CI" />
+    </a>
     <img src="https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white" alt="Python" />
     <img src="https://img.shields.io/badge/PyTorch-2.x_CUDA-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch" />
     <img src="https://img.shields.io/badge/Ollama-Local_LLM-4C9AFF" alt="Ollama" />

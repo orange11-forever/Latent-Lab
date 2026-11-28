@@ -34,6 +34,12 @@ def test_pytorch_single_variable_and_reopen(tmp_path: Path):
     sys_st = client.get("/api/system/status").json()
     assert sys_st["pytorch"]["available"] is True
 
+    web_index = Path(__file__).resolve().parent.parent / "latentlab" / "web" / "index.html"
+    if web_index.exists():
+        spa = client.get("/")
+        assert spa.status_code == 200
+        assert "Latent Lab" in spa.text
+
     # 1. 创建问题
     q = client.post(
         "/api/questions",
@@ -146,3 +152,4 @@ def test_pytorch_single_variable_and_reopen(tmp_path: Path):
     assert len(q_reloaded["runs"]) == 3
     r1_reloaded = client2.get(f"/api/runs/{r1['spec']['id']}").json()
     assert r1_reloaded["summary"]["last_step"] == 40
+    app2.state.store.db.close()
