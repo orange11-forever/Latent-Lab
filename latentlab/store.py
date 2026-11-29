@@ -279,7 +279,34 @@ class Store:
 def summarize(spec: dict, events: list[dict]) -> dict:
     if spec["source"] == "ollama":
         return summarize_ollama(events)
+    if spec.get("kind") == "inference":
+        return summarize_probe(events)
     return summarize_training(events)
+
+
+def summarize_probe(events: list[dict]) -> dict:
+    loaded = next((e for e in events if e.get("type") == "loaded"), None) or {}
+    chunks = [e for e in events if e.get("type") == "chunk"]
+    final = next((e for e in reversed(events) if e.get("type") == "final"), None)
+    st = (final or {}).get("stats") or {}
+    err = next((e for e in reversed(events) if e.get("type") == "error"), None)
+    return {
+        "n_layer": st.get("n_layer", loaded.get("n_layer")),
+        "n_head": st.get("n_head", loaded.get("n_head")),
+        "d_model": st.get("d_model", loaded.get("d_model")),
+        "params": st.get("params", loaded.get("params")),
+        "prompt_tokens": st.get("prompt_tokens"),
+        "generated_tokens": st.get("generated_tokens"),
+        "total_tokens": st.get("total_tokens"),
+        "load_s": st.get("load_s", loaded.get("load_s")),
+        "probe_forward_s": st.get("probe_forward_s"),
+        "generate_s": st.get("generate_s"),
+        "total_s": st.get("total_s"),
+        "peak_activation_layer": st.get("peak_activation_layer"),
+        "peak_activation_l2": st.get("peak_activation_l2"),
+        "response_chunks": sum(1 for c in chunks if c.get("channel") == "response"),
+        "error": err.get("message") if err else None,
+    }
 
 
 def summarize_ollama(events: list[dict]) -> dict:

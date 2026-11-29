@@ -43,6 +43,22 @@ PYTORCH_TRAIN_FIELDS: list[tuple[str, str, Any]] = [
     ("config.seed", "随机种子 (seed)", lambda s: (s.get("config") or {}).get("seed")),
 ]
 
+PYTORCH_PROBE_FIELDS: list[tuple[str, str, Any]] = [
+    ("model.name", "模型名称", lambda s: (s.get("model") or {}).get("name")),
+    ("model.source_type", "权重来源类型", lambda s: (s.get("model") or {}).get("source_type")),
+    (
+        "model.fingerprint",
+        "权重版本指纹",
+        lambda s: (s.get("model") or {}).get("fingerprint") or (s.get("model") or {}).get("revision") or "未知",
+    ),
+    ("input.prompt", "提示词", lambda s: _short_prompt((s.get("input") or {}).get("prompt", ""))),
+    ("input.apply_chat_template", "对话模板 (chat_template)", lambda s: bool((s.get("input") or {}).get("apply_chat_template"))),
+    ("config.max_new_tokens", "生成步数 (max_new_tokens)", lambda s: (s.get("config") or {}).get("max_new_tokens")),
+    ("config.temperature", "温度 (temperature)", lambda s: (s.get("config") or {}).get("temperature")),
+    ("config.dtype", "计算精度 (dtype)", lambda s: (s.get("config") or {}).get("dtype")),
+    ("config.seed", "随机种子 (seed)", lambda s: (s.get("config") or {}).get("seed")),
+]
+
 
 def _short_prompt(p: str) -> str:
     clean = " ".join(p.split())
@@ -75,7 +91,13 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
         }
 
     source = next(iter(sources))
-    fields = OLLAMA_FIELDS if source == "ollama" else PYTORCH_TRAIN_FIELDS
+    kind = next(iter(kinds))
+    if source == "ollama":
+        fields = OLLAMA_FIELDS
+    elif kind == "inference":
+        fields = PYTORCH_PROBE_FIELDS
+    else:
+        fields = PYTORCH_TRAIN_FIELDS
 
     rows: list[dict[str, Any]] = []
     changed_labels: list[str] = []
@@ -86,8 +108,8 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
         if key == "input.prompt":
             raw_vals = {_raw_prompt(r["spec"]) for r in runs}
             diff = len(raw_vals) > 1
-        elif key == "model.digest":
-            # 如果模型名称本身已经不同，不把 digest 重复算作第二个改动变量
+        elif key in {"model.digest", "model.fingerprint"}:
+            # 如果模型名称本身已经不同，不把 digest / fingerprint 重复算作第二个改动变量
             raw_vals = {v for v in vals.values()}
             model_names = {(r["spec"].get("model") or {}).get("name") for r in runs}
             diff = len(raw_vals) > 1 and len(model_names) == 1
@@ -124,7 +146,10 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
             "is_env": True,
         })
         if len(set(devs.values())) > 1:
-            env_warnings.append("不同运行使用了不同的计算设备，耗时速度不可直接比较，但步级损失与梯度曲线仍可对照。")
+            if kind == "inference":
+                env_warnings.append("不同运行使用了不同的计算设备，加载与前向耗时不可直接比较，但同精度下层激活与注意力分布仍可对照。")
+            else:
+                env_warnings.append("不同运行使用了不同的计算设备，耗时速度不可直接比较，但步级损失与梯度曲线仍可对照。")
 
     if len(changed_keys) == 1:
         status = "single_variable"
@@ -140,6 +165,7 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
         "same_source": True,
         "can_overlay": True,
         "source": source,
+        "kind": kind,
         "control_status": status,
         "control_message": msg,
         "changed_keys": changed_keys,
