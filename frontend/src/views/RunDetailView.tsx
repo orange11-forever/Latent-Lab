@@ -9,6 +9,7 @@ import {
   StatusBadge,
 } from "../components/Formatters";
 import type { Question, RunEvent, RunRecord } from "../types";
+import { ProbeInspector } from "./InternalsView";
 
 export function RunDetailView({
   runId,
@@ -116,8 +117,8 @@ export function RunDetailView({
         </button>
         <h1 style={{ margin: 0 }}>
           <span>{run.spec.id}</span>
-          <SourceBadge source={run.spec.source} />
-          <span>{run.meta.label || run.spec.model?.name}</span>
+          <SourceBadge source={run.spec.source} kind={run.spec.kind} />
+          <span>{run.meta.label || run.spec.model?.name || run.spec.model?.model_ref}</span>
           <StatusBadge status={run.status.status} />
         </h1>
         <div className="spacer" />
@@ -168,6 +169,8 @@ export function RunDetailView({
 
       {run.spec.source === "ollama" ? (
         <OllamaRunBody run={run} events={events} />
+      ) : run.spec.kind === "inference" ? (
+        <TorchProbeRunBody run={run} events={events} />
       ) : (
         <TorchRunBody
           run={run}
@@ -176,6 +179,188 @@ export function RunDetailView({
           onSelectSnap={setSelectedSnapIdx}
         />
       )}
+    </div>
+  );
+}
+
+function TorchProbeRunBody({
+  run,
+  events,
+}: {
+  run: RunRecord;
+  events: RunEvent[];
+}) {
+  const isRunning =
+    run.status.status === "running" || run.status.status === "queued";
+  const isDone = run.status.status === "done";
+  const chunks = events.filter((e) => e.type === "chunk");
+  const streamedText = chunks.map((c) => c.text || "").join("");
+  const stageEvents = events.filter(
+    (e) => e.message || e.stage || e.type === "start" || e.type === "status" || e.type === "progress"
+  );
+
+  if (isDone) {
+    return (
+      <>
+        <ProbeInspector runId={run.spec.id} run={run} embedded />
+
+        <div className="grid g2" style={{ marginTop: 14 }}>
+          <div className="card">
+            <h3>探针阶段耗时与数据出处</h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>阶段指标</th>
+                  <th className="num">实测数值</th>
+                  <th>数据出处</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>权重与分词器加载耗时 (load_s)</td>
+                  <td className="num">{fmtSec(run.summary?.timing?.load_s)}</td>
+                  <td>
+                    <SourceBadge source="pytorch" kind="inference" /> 子进程计时
+                  </td>
+                </tr>
+                <tr>
+                  <td>生成阶段耗时 (generate_s)</td>
+                  <td className="num">{fmtSec(run.summary?.timing?.generate_s)}</td>
+                  <td>
+                    <SourceBadge source="pytorch" kind="inference" /> 子进程计时
+                  </td>
+                </tr>
+                <tr>
+                  <td>注意力与激活前向提取耗时 (probe_forward_s)</td>
+                  <td className="num">{fmtSec(run.summary?.timing?.probe_forward_s)}</td>
+                  <td>
+                    <SourceBadge source="pytorch" kind="inference" /> eager forward
+                  </td>
+                </tr>
+                <tr>
+                  <td>总耗时 (total_s)</td>
+                  <td className="num">{fmtSec(run.summary?.timing?.total_s)}</td>
+                  <td className="mini">端到端合计</td>
+                </tr>
+              </tbody>
+            </table>
+            <ProvenanceBar run={run} />
+          </div>
+
+          <div className="card">
+            <h3>冻结的运行配置 (spec.json)</h3>
+            <pre
+              style={{
+                background: "var(--panel3)",
+                padding: 10,
+                borderRadius: 8,
+                fontSize: 11,
+                color: "var(--muted)",
+                maxHeight: 220,
+                overflow: "auto",
+              }}
+            >
+              {JSON.stringify(
+                {
+                  model: run.spec.model,
+                  input: run.spec.input,
+                  config: run.spec.config,
+                  capture: run.spec.capture,
+                  environment: run.spec.environment,
+                },
+                null,
+                2
+              )}
+            </pre>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  return (
+    <div className="grid g-main">
+      <div className="card">
+        <h3>
+          <span>PyTorch 内部探针实时进展</span>
+          <span className="r">
+            <StatusBadge status={run.status.status} />
+          </span>
+        </h3>
+        <div className="gen" style={{ maxHeight: 360 }}>
+          <div className="prompt">
+            <b>输入提示词：</b>
+            {"\n"}
+            {run.spec.input?.raw_prompt || run.spec.input?.prompt}
+          </div>
+          {stageEvents.length > 0 && (
+            <div className="think">
+              <b>子进程阶段日志：</b>
+              {stageEvents.map((ev, idx) => (
+                <div key={idx}>
+                  [{ev.t?.toFixed(2)}s] {ev.stage ? `${ev.stage}: ` : ""}
+                  {ev.message || ev.type}
+                </div>
+              ))}
+            </div>
+          )}
+          <span>
+            {streamedText ||
+              (isRunning
+                ? "正在加载权重并执行 eager attention 前向钩子采集（首次拉取模型可能需要下载时间）…"
+                : "（探针未产出文本）")}
+          </span>
+          {isRunning && (
+            <span
+              className="cursor"
+              style={{ background: "var(--torch)" }}
+            />
+          )}
+        </div>
+        {run.stdout_tail && !isRunning && (
+          <pre
+            style={{
+              marginTop: 10,
+              background: "var(--panel3)",
+              padding: 10,
+              borderRadius: 8,
+              fontSize: 11,
+              color: "var(--muted)",
+              maxHeight: 160,
+              overflow: "auto",
+            }}
+          >
+            {run.stdout_tail}
+          </pre>
+        )}
+        <ProvenanceBar run={run} />
+      </div>
+
+      <div className="card">
+        <h3>冻结的探针配置 (spec.json)</h3>
+        <pre
+          style={{
+            background: "var(--panel3)",
+            padding: 10,
+            borderRadius: 8,
+            fontSize: 11,
+            color: "var(--muted)",
+            maxHeight: 340,
+            overflow: "auto",
+          }}
+        >
+          {JSON.stringify(
+            {
+              model: run.spec.model,
+              input: run.spec.input,
+              config: run.spec.config,
+              capture: run.spec.capture,
+            },
+            null,
+            2
+          )}
+        </pre>
+      </div>
     </div>
   );
 }
@@ -653,7 +838,7 @@ function TorchRunBody({
         <div className="card">
           <h3>
             <span>关键步骤权重快照 ({snapEvs.length})</span>
-            <span className="r mini">保存在 artifacts/*.pt</span>
+            <span className="r mini">保存在 artifacts/*.pt · 可直接在内部探针中加载</span>
           </h3>
           {snapEvs.length === 0 ? (
             <div className="mini">暂无快照</div>

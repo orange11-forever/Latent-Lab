@@ -9,13 +9,14 @@ import {
   SourceBadge,
   StatusBadge,
 } from "../components/Formatters";
-import type { Question, RunRecord } from "../types";
+import type { ExperimentMode, Question, RunRecord } from "../types";
 
 export function DashboardView({
   runs,
   questions,
   onOpenRun,
   onOpenQuestion,
+  onOpenInternals,
   onNewRun,
   onNewQuestion,
 }: {
@@ -23,11 +24,17 @@ export function DashboardView({
   questions: Question[];
   onOpenRun: (rid: string) => void;
   onOpenQuestion: (qid: string) => void;
-  onNewRun: (source?: "ollama" | "pytorch") => void;
+  onOpenInternals?: () => void;
+  onNewRun: (source?: "ollama" | "pytorch" | ExperimentMode) => void;
   onNewQuestion: () => void;
 }) {
   const latestOllama = runs.find((r) => r.spec.source === "ollama") || null;
-  const latestTorch = runs.find((r) => r.spec.source === "pytorch") || null;
+  const latestTorchTrain =
+    runs.find((r) => r.spec.source === "pytorch" && r.spec.kind !== "inference") ||
+    null;
+  const latestProbe =
+    runs.find((r) => r.spec.source === "pytorch" && r.spec.kind === "inference") ||
+    null;
 
   const [ollamaDetail, setOllamaDetail] = useState<RunRecord | null>(null);
   const [torchDetail, setTorchDetail] = useState<RunRecord | null>(null);
@@ -43,7 +50,10 @@ export function DashboardView({
         if (alive) setOllamaDetail(d);
       });
     load();
-    if (latestOllama.status.status === "running" || latestOllama.status.status === "queued") {
+    if (
+      latestOllama.status.status === "running" ||
+      latestOllama.status.status === "queued"
+    ) {
       const iv = setInterval(load, 500);
       return () => {
         alive = false;
@@ -56,17 +66,20 @@ export function DashboardView({
   }, [latestOllama?.spec.id, latestOllama?.status.status]);
 
   useEffect(() => {
-    if (!latestTorch) {
+    if (!latestTorchTrain) {
       setTorchDetail(null);
       return;
     }
     let alive = true;
     const load = () =>
-      api.getRun(latestTorch.spec.id).then((d) => {
+      api.getRun(latestTorchTrain.spec.id).then((d) => {
         if (alive) setTorchDetail(d);
       });
     load();
-    if (latestTorch.status.status === "running" || latestTorch.status.status === "queued") {
+    if (
+      latestTorchTrain.status.status === "running" ||
+      latestTorchTrain.status.status === "queued"
+    ) {
       const iv = setInterval(load, 600);
       return () => {
         alive = false;
@@ -76,13 +89,13 @@ export function DashboardView({
     return () => {
       alive = false;
     };
-  }, [latestTorch?.spec.id, latestTorch?.status.status]);
+  }, [latestTorchTrain?.spec.id, latestTorchTrain?.status.status]);
 
   return (
     <div>
       <h1>仪表盘</h1>
       <div className="sub">
-        当前运行状态、实时曲线与实验记录 · 点击任意卡片可下钻查看详情或发起单变量对照
+        当前运行状态、实时曲线与模型内部探针 · 点击任意卡片可下钻查看详情或发起单变量对照
       </div>
 
       <div className="grid g-main">
@@ -126,10 +139,12 @@ export function DashboardView({
         {/* 右侧：最新 PyTorch 训练 */}
         <div className="card">
           <h3>
-            <SourceBadge source="pytorch" />
+            <SourceBadge source="pytorch" kind="training" />
             <span>
               训练观察{" "}
-              {torchDetail ? `· ${torchDetail.meta.label || torchDetail.spec.model?.name}` : ""}
+              {torchDetail
+                ? `· ${torchDetail.meta.label || torchDetail.spec.model?.name}`
+                : ""}
             </span>
             <span className="r">
               {torchDetail ? (
@@ -150,7 +165,10 @@ export function DashboardView({
                   </button>
                 </>
               ) : (
-                <button className="btn sm" onClick={() => onNewRun("pytorch")}>
+                <button
+                  className="btn sm"
+                  onClick={() => onNewRun("pytorch-train")}
+                >
                   ＋ 跑一次训练
                 </button>
               )}
@@ -165,6 +183,90 @@ export function DashboardView({
             <TorchLiveCard run={torchDetail} />
           )}
         </div>
+      </div>
+
+      {/* 中间栏：PyTorch 内部探针（注意力热力图与层激活）快捷入口 */}
+      <div className="card" style={{ marginTop: 14 }}>
+        <h3>
+          <SourceBadge source="pytorch" kind="inference" />
+          <span>
+            模型内部探针（注意力热力图 · 多头熵 · 逐层激活）
+            {latestProbe
+              ? ` · 最新 ${latestProbe.spec.id} (${
+                  latestProbe.meta.label ||
+                  latestProbe.spec.model?.name ||
+                  latestProbe.spec.model?.model_ref
+                })`
+              : ""}
+          </span>
+          <span className="r">
+            {latestProbe && <StatusBadge status={latestProbe.status.status} />}
+            {onOpenInternals && (
+              <button className="btn sm" onClick={onOpenInternals}>
+                ▦ 打开注意力与激活视图 →
+              </button>
+            )}
+            <button
+              className="btn sm primary"
+              onClick={() => onNewRun("pytorch-probe")}
+            >
+              ＋ 发起内部探针
+            </button>
+          </span>
+        </h3>
+
+        {!latestProbe ? (
+          <div className="mini">
+            支持通过 HF 镜像拉取千问/GPT-2、读取本机权重目录或直接加载上方训练实验保存的{" "}
+            <code>snap_*.pt</code> 快照，在独立 PyTorch 进程中实测每个 token 的注意力分布与隐藏层激活。
+          </div>
+        ) : (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <div className="mini" style={{ flex: 1, minWidth: 260 }}>
+              提示词：
+              <span style={{ color: "var(--text)" }}>
+                {latestProbe.spec.input?.raw_prompt || latestProbe.spec.input?.prompt}
+              </span>
+              {latestProbe.summary?.generated_text ? (
+                <>
+                  {" "}
+                  · 生成：
+                  <span style={{ color: "var(--torch)" }}>
+                    {latestProbe.summary.generated_text}
+                  </span>
+                </>
+              ) : null}
+            </div>
+            <div className="mini" style={{ display: "flex", gap: 14 }}>
+              {latestProbe.summary?.total_len ? (
+                <span>序列长度 {latestProbe.summary.total_len} tok</span>
+              ) : null}
+              {latestProbe.summary?.timing?.probe_forward_s !== undefined ? (
+                <span>
+                  探针前向 {fmtSec(latestProbe.summary.timing.probe_forward_s)}
+                </span>
+              ) : null}
+              <a
+                href={`#${latestProbe.spec.id}`}
+                style={{ color: "var(--torch)" }}
+                onClick={(e) => {
+                  e.preventDefault();
+                  onOpenRun(latestProbe.spec.id);
+                }}
+              >
+                下钻该次探针详情 →
+              </a>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 下半屏：最近的问题 + 运行历史 */}
@@ -233,9 +335,11 @@ export function DashboardView({
                   >
                     <td>{r.spec.id}</td>
                     <td>
-                      <SourceBadge source={r.spec.source} />
+                      <SourceBadge source={r.spec.source} kind={r.spec.kind} />
                     </td>
-                    <td>{r.meta.label || r.spec.model?.name}</td>
+                    <td>
+                      {r.meta.label || r.spec.model?.name || r.spec.model?.model_ref}
+                    </td>
                     <td>
                       <StatusBadge status={r.status.status} />
                     </td>

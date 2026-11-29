@@ -1,11 +1,22 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { Question, RunRecord, SystemStatus } from "../types";
+import type {
+  CharSnapshotItem,
+  ExperimentMode,
+  LocalModelValidation,
+  ProbeConfig,
+  ProbePreset,
+  Question,
+  RunRecord,
+  StartProbeRunRequest,
+  SystemStatus,
+} from "../types";
 
 const SHORT_PROMPT_SAMPLE =
   "请用三句话概括：为什么白天看到的天空是蓝色的，而傍晚太阳附近会偏红？";
 
-const LONG_PROMPT_SAMPLE = `下面是一份关于实验方法与模型观测的研究笔记，请阅读全文后，用 4 条要点总结文中提到的核心原则，不要编造原文未提到的信息：
+const LONG_PROMPT_SAMPLE =
+  `下面是一份关于实验方法与模型观测的研究笔记，请阅读全文后，用 4 条要点总结文中提到的核心原则，不要编造原文未提到的信息：
 
 ` +
   Array.from(
@@ -13,6 +24,34 @@ const LONG_PROMPT_SAMPLE = `下面是一份关于实验方法与模型观测的�
     (_, i) =>
       `【第 ${i + 1} 节】在观察本地语言模型或神经网络训练过程时，最常见的误区是同时改动多个超参数却试图把结果归因给单一因素。例如，当我们同时修改上下文长度、采样温度与系统提示词时，输出分布与耗时的变化会混杂在一起。同理，在比较两次推理速度时，如果第一次运行包含了模型从磁盘加载到显存的冷启动开销，而第二次运行直接复用了驻留显存中的权重，总耗时就会产生系统性偏差。因此，每一次实验记录都应当把模型版本摘要、输入内容、采样或优化器参数、随机种子以及运行环境状态完整保存下来，并且把服务端原生统计与客户端外部计时明确区分开。`
   ).join("\n\n");
+
+const PROBE_PROMPT_SAMPLE =
+  "小李把雨伞借给了小张，因为他在出门前看了天气预报说下午有暴雨。请问这里的「他」更可能指谁？请用一句话回答。";
+
+const CHAR_SNAP_PROMPT_SAMPLE = "春眠不觉晓，处处闻啼鸟。";
+
+const FALLBACK_PROBE_PRESETS: ProbePreset[] = [
+  {
+    repo_id: "Qwen/Qwen3-0.6B",
+    name: "Qwen3-0.6B",
+    description: "轻量千问3模型，适合在单卡上观察多层多头注意力",
+  },
+  {
+    repo_id: "Qwen/Qwen2.5-0.5B-Instruct",
+    name: "Qwen2.5-0.5B-Instruct",
+    description: "24层×14头指令微调小模型，下载快、显存占用低",
+  },
+  {
+    repo_id: "Qwen/Qwen2.5-1.5B-Instruct",
+    name: "Qwen2.5-1.5B-Instruct",
+    description: "28层中等规模指令模型，适合对照规模变化对层激活的影响",
+  },
+  {
+    repo_id: "gpt2",
+    name: "GPT-2 (124M)",
+    description: "经典 12层×12头因果 Transformer 基准模型",
+  },
+];
 
 export function NewQuestionModal({
   onClose,
@@ -54,11 +93,25 @@ export function NewQuestionModal({
             className="chip"
             onClick={() => {
               setTitle("同一个千问模型处理短文和长文，时间主要花在处理输入还是生成输出？");
-              setHypothesis("提示词变长几十倍后，处理输入的耗时占比会显著上升，但短回复下生成输出仍是主要耗时。");
+              setHypothesis(
+                "提示词变长几十倍后，处理输入的耗时占比会显著上升，但短回复下生成输出仍是主要耗时。"
+              );
               setVariable("提示词长度（短文 vs 长文）");
             }}
           >
             示例 1：短文 vs 长文耗时（Ollama）
+          </span>
+          <span
+            className="chip"
+            onClick={() => {
+              setTitle("只改变代词前的因果语境，中高层注意力头对候选人名的权重会随之转移吗？");
+              setHypothesis(
+                "部分中高层注意力头在查询代词「他」时，会对因果上合理的先行词分配更高注意力权重。"
+              );
+              setVariable("提示词中的因果子句（借伞原因）");
+            }}
+          >
+            示例 2：指代消歧注意力对照（PyTorch 探针）
           </span>
           <span
             className="chip"
@@ -68,7 +121,7 @@ export function NewQuestionModal({
               setVariable("学习率 (lr)");
             }}
           >
-            示例 2：学习率对照（PyTorch）
+            示例 3：学习率对照（PyTorch 训练）
           </span>
         </div>
 
@@ -96,10 +149,14 @@ export function NewQuestionModal({
             <input
               value={variable}
               onChange={(e) => setVariable(e.target.value)}
-              placeholder="例如：学习率 lr / 提示词长度 / 采样温度"
+              placeholder="例如：学习率 lr / 提示词长度 / 对话模板开关"
             />
           </div>
-          {err && <div className="note bad" style={{ marginBottom: 10 }}>{err}</div>}
+          {err && (
+            <div className="note bad" style={{ marginBottom: 10 }}>
+              {err}
+            </div>
+          )}
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
             <button type="button" className="btn" onClick={onClose}>
               取消
@@ -112,6 +169,23 @@ export function NewQuestionModal({
       </div>
     </div>
   );
+}
+
+function resolveInitialTab(
+  cloneFrom?: RunRecord | null,
+  defaultSource?: "ollama" | "pytorch" | ExperimentMode
+): ExperimentMode {
+  if (cloneFrom) {
+    if (cloneFrom.spec.source === "ollama") return "ollama";
+    if (cloneFrom.spec.kind === "inference") return "pytorch-probe";
+    return "pytorch-train";
+  }
+  if (defaultSource === "ollama") return "ollama";
+  if (defaultSource === "pytorch-probe") return "pytorch-probe";
+  if (defaultSource === "pytorch-train" || defaultSource === "pytorch") {
+    return "pytorch-train";
+  }
+  return "ollama";
 }
 
 export function NewRunModal({
@@ -127,23 +201,30 @@ export function NewRunModal({
   system: SystemStatus | null;
   questions: Question[];
   defaultQuestionId?: string | null;
-  defaultSource?: "ollama" | "pytorch";
+  defaultSource?: "ollama" | "pytorch" | ExperimentMode;
   defaultModel?: string;
   cloneFrom?: RunRecord | null;
   onClose: () => void;
   onStarted: (run: RunRecord) => void;
 }) {
-  const initSource = cloneFrom?.spec.source || defaultSource || "ollama";
-  const [source, setSource] = useState<"ollama" | "pytorch">(initSource);
+  const [tab, setTab] = useState<ExperimentMode>(() =>
+    resolveInitialTab(cloneFrom, defaultSource)
+  );
   const [questionId, setQuestionId] = useState<string>(
     cloneFrom?.meta.question_id || defaultQuestionId || ""
   );
   const [label, setLabel] = useState<string>("");
 
-  // Ollama 状态
+  const isCloningOllama = cloneFrom?.spec.source === "ollama";
+  const isCloningProbe =
+    cloneFrom?.spec.source === "pytorch" && cloneFrom?.spec.kind === "inference";
+  const isCloningTrain =
+    cloneFrom?.spec.source === "pytorch" && cloneFrom?.spec.kind === "training";
+
+  // ==================== 1. Ollama 推理状态 ====================
   const models = system?.ollama.models || [];
   const fallbackModel =
-    (cloneFrom?.spec.source === "ollama" ? cloneFrom.spec.model?.name : "") ||
+    (isCloningOllama ? cloneFrom?.spec.model?.name : "") ||
     defaultModel ||
     models.find((m) => m.name.includes("qwen3:4b"))?.name ||
     models.find((m) => m.name.includes("qwen"))?.name ||
@@ -151,78 +232,266 @@ export function NewRunModal({
     "qwen3:4b";
 
   const [ollamaModel, setOllamaModel] = useState<string>(fallbackModel);
-  const [prompt, setPrompt] = useState<string>(
-    cloneFrom?.spec.source === "ollama"
-      ? cloneFrom.spec.input?.prompt || ""
-      : SHORT_PROMPT_SAMPLE
+  const [prompt, setOllamaPrompt] = useState<string>(
+    isCloningOllama ? cloneFrom?.spec.input?.prompt || "" : SHORT_PROMPT_SAMPLE
   );
   const [systemPrompt, setSystemPrompt] = useState<string>(
-    cloneFrom?.spec.source === "ollama" ? cloneFrom.spec.input?.system || "" : ""
+    isCloningOllama ? cloneFrom?.spec.input?.system || "" : ""
   );
   const [temperature, setTemperature] = useState<string>(
-    String(cloneFrom?.spec.config?.options?.temperature ?? 0.7)
+    String(isCloningOllama ? cloneFrom?.spec.config?.options?.temperature ?? 0.7 : 0.7)
   );
   const [numPredict, setNumPredict] = useState<string>(
-    String(cloneFrom?.spec.config?.options?.num_predict ?? 256)
+    String(isCloningOllama ? cloneFrom?.spec.config?.options?.num_predict ?? 256 : 256)
   );
   const [numCtx, setNumCtx] = useState<string>(
-    String(cloneFrom?.spec.config?.options?.num_ctx ?? 8192)
+    String(isCloningOllama ? cloneFrom?.spec.config?.options?.num_ctx ?? 8192 : 8192)
   );
   const [ollamaSeed, setOllamaSeed] = useState<string>(
-    String(cloneFrom?.spec.config?.options?.seed ?? 42)
+    String(isCloningOllama ? cloneFrom?.spec.config?.options?.seed ?? 42 : 42)
   );
   const [thinkMode, setThinkMode] = useState<string>(
-    cloneFrom?.spec.config?.think === true
+    isCloningOllama && cloneFrom?.spec.config?.think === true
       ? "true"
-      : cloneFrom?.spec.config?.think === false
+      : isCloningOllama && cloneFrom?.spec.config?.think === false
       ? "false"
       : "false"
   );
 
-  // PyTorch 训练状态
+  // ==================== 2. PyTorch 内部探针状态 ====================
+  const initProbeModelSource = (
+    isCloningProbe
+      ? cloneFrom?.spec.model?.model_source ||
+        cloneFrom?.spec.config?.model_source ||
+        "hf_hub"
+      : "hf_hub"
+  ) as "hf_hub" | "local_dir" | "char_snapshot";
+
+  const [probeConfig, setProbeConfig] = useState<ProbeConfig | null>(null);
+  const [charSnapshots, setCharSnapshots] = useState<CharSnapshotItem[]>([]);
+
+  const [probeModelSource, setProbeModelSource] = useState<
+    "hf_hub" | "local_dir" | "char_snapshot"
+  >(initProbeModelSource);
+
+  const [hfModelRef, setHfModelRef] = useState<string>(
+    isCloningProbe && initProbeModelSource === "hf_hub"
+      ? cloneFrom?.spec.model?.model_ref ||
+          cloneFrom?.spec.model?.repo_id ||
+          cloneFrom?.spec.model?.name ||
+          "Qwen/Qwen2.5-0.5B-Instruct"
+      : "Qwen/Qwen2.5-0.5B-Instruct"
+  );
+  const [hfEndpoint, setHfEndpoint] = useState<string>(
+    isCloningProbe
+      ? cloneFrom?.spec.model?.hf_endpoint ||
+          cloneFrom?.spec.config?.hf_endpoint ||
+          ""
+      : ""
+  );
+  const [hfRevision, setHfRevision] = useState<string>(
+    isCloningProbe
+      ? cloneFrom?.spec.model?.revision || cloneFrom?.spec.config?.revision || ""
+      : ""
+  );
+  const [probeCacheDir, setProbeCacheDir] = useState<string>(
+    isCloningProbe
+      ? cloneFrom?.spec.model?.cache_dir || cloneFrom?.spec.config?.cache_dir || ""
+      : ""
+  );
+  const [savingEndpoint, setSavingEndpoint] = useState(false);
+  const [endpointSavedMsg, setEndpointSavedMsg] = useState("");
+
+  const [localModelPath, setLocalModelPath] = useState<string>(
+    isCloningProbe && initProbeModelSource === "local_dir"
+      ? cloneFrom?.spec.model?.model_ref ||
+          cloneFrom?.spec.model?.path ||
+          cloneFrom?.spec.model?.name ||
+          ""
+      : ""
+  );
+  const [validatingLocal, setValidatingLocal] = useState(false);
+  const [localValidation, setLocalValidation] = useState<LocalModelValidation | null>(
+    null
+  );
+  const [localValidateErr, setLocalValidateErr] = useState<string>("");
+
+  const [selectedSnapshotKey, setSelectedSnapshotKey] = useState<string>(() => {
+    if (isCloningProbe && initProbeModelSource === "char_snapshot") {
+      const rId =
+        cloneFrom?.spec.model?.snapshot_run_id ||
+        cloneFrom?.spec.config?.snapshot_run_id ||
+        "";
+      const sTag =
+        cloneFrom?.spec.model?.snapshot_tag ||
+        cloneFrom?.spec.config?.snapshot_tag ||
+        "";
+      if (rId && sTag) return `${rId}::${sTag}`;
+    }
+    return "";
+  });
+
+  const [probePrompt, setProbePrompt] = useState<string>(
+    isCloningProbe
+      ? cloneFrom?.spec.input?.raw_prompt ??
+          cloneFrom?.spec.input?.prompt ??
+          PROBE_PROMPT_SAMPLE
+      : PROBE_PROMPT_SAMPLE
+  );
+  const [applyChatTemplate, setApplyChatTemplate] = useState<boolean>(
+    isCloningProbe
+      ? Boolean(
+          cloneFrom?.spec.input?.apply_chat_template ??
+            cloneFrom?.spec.config?.apply_chat_template ??
+            true
+        )
+      : true
+  );
+  const [probeMaxNewTokens, setProbeMaxNewTokens] = useState<string>(
+    String(isCloningProbe ? cloneFrom?.spec.config?.max_new_tokens ?? 16 : 16)
+  );
+  const [probeMaxSeqLen, setProbeMaxSeqLen] = useState<string>(
+    String(isCloningProbe ? cloneFrom?.spec.config?.max_seq_len ?? 256 : 256)
+  );
+  const [probeDtype, setProbeDtype] = useState<string>(
+    String(
+      isCloningProbe
+        ? cloneFrom?.spec.config?.dtype || cloneFrom?.spec.model?.dtype || "auto"
+        : "auto"
+    )
+  );
+  const [probeTemperature, setProbeTemperature] = useState<string>(
+    String(isCloningProbe ? cloneFrom?.spec.config?.temperature ?? 0 : 0)
+  );
+  const [probeSeed, setProbeSeed] = useState<string>(
+    String(isCloningProbe ? cloneFrom?.spec.config?.seed ?? 42 : 42)
+  );
+
+  // 加载探针全局配置与可用训练快照
+  useEffect(() => {
+    let alive = true;
+    api
+      .getProbeConfig()
+      .then((cfg) => {
+        if (!alive) return;
+        setProbeConfig(cfg);
+        setHfEndpoint((prev) => prev || cfg.hf_endpoint || "https://hf-mirror.com");
+        setProbeCacheDir((prev) => prev || cfg.cache_dir || "");
+      })
+      .catch(() => {
+        if (!alive) return;
+        setHfEndpoint((prev) => prev || "https://hf-mirror.com");
+      });
+
+    api
+      .listCharSnapshots()
+      .then((snaps) => {
+        if (!alive) return;
+        setCharSnapshots(snaps);
+        if (snaps.length > 0) {
+          setSelectedSnapshotKey((prev) =>
+            prev || `${snaps[0].run_id}::${snaps[0].snapshot_tag}`
+          );
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
+
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // ==================== 3. PyTorch 训练状态 ====================
   const [datasetId, setDatasetId] = useState<string>(
-    cloneFrom?.spec.source === "pytorch"
-      ? cloneFrom.spec.input?.dataset_id || "classical_cn"
+    isCloningTrain
+      ? cloneFrom?.spec.input?.dataset_id || "classical_cn"
       : "classical_cn"
   );
   const [customText, setCustomText] = useState<string>("");
   const [lr, setLr] = useState<string>(
-    String(cloneFrom?.spec.source === "pytorch" ? cloneFrom.spec.config?.lr ?? 0.001 : 0.001)
+    String(isCloningTrain ? cloneFrom?.spec.config?.lr ?? 0.001 : 0.001)
   );
   const [steps, setSteps] = useState<string>(
-    String(cloneFrom?.spec.source === "pytorch" ? cloneFrom.spec.config?.steps ?? 600 : 600)
+    String(isCloningTrain ? cloneFrom?.spec.config?.steps ?? 600 : 600)
   );
   const [batchSize, setBatchSize] = useState<string>(
-    String(cloneFrom?.spec.source === "pytorch" ? cloneFrom.spec.config?.batch_size ?? 64 : 64)
+    String(isCloningTrain ? cloneFrom?.spec.config?.batch_size ?? 64 : 64)
   );
   const [blockSize, setBlockSize] = useState<string>(
-    String(cloneFrom?.spec.source === "pytorch" ? cloneFrom.spec.config?.block_size ?? 128 : 128)
+    String(isCloningTrain ? cloneFrom?.spec.config?.block_size ?? 128 : 128)
   );
   const [nLayer, setNLayer] = useState<string>(
-    String(cloneFrom?.spec.source === "pytorch" ? cloneFrom.spec.model?.n_layer ?? 4 : 4)
+    String(isCloningTrain ? cloneFrom?.spec.model?.n_layer ?? 4 : 4)
   );
   const [nHead, setNHead] = useState<string>(
-    String(cloneFrom?.spec.source === "pytorch" ? cloneFrom.spec.model?.n_head ?? 4 : 4)
+    String(isCloningTrain ? cloneFrom?.spec.model?.n_head ?? 4 : 4)
   );
   const [dModel, setDModel] = useState<string>(
-    String(cloneFrom?.spec.source === "pytorch" ? cloneFrom.spec.model?.d_model ?? 128 : 128)
+    String(isCloningTrain ? cloneFrom?.spec.model?.d_model ?? 128 : 128)
   );
   const [gradClip, setGradClip] = useState<string>(
-    String(cloneFrom?.spec.source === "pytorch" ? cloneFrom.spec.config?.grad_clip ?? 0 : 0)
+    String(isCloningTrain ? cloneFrom?.spec.config?.grad_clip ?? 0 : 0)
   );
   const [seed, setSeed] = useState<string>(
-    String(cloneFrom?.spec.source === "pytorch" ? cloneFrom.spec.config?.seed ?? 42 : 42)
+    String(isCloningTrain ? cloneFrom?.spec.config?.seed ?? 42 : 42)
   );
 
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+
+  const presets =
+    probeConfig?.presets && probeConfig.presets.length > 0
+      ? probeConfig.presets
+      : FALLBACK_PROBE_PRESETS;
+
+  async function handleSaveProbeConfig() {
+    if (!hfEndpoint.trim()) return;
+    setSavingEndpoint(true);
+    setEndpointSavedMsg("");
+    try {
+      const updated = await api.setProbeConfig({
+        hf_endpoint: hfEndpoint.trim(),
+        cache_dir: probeCacheDir.trim() || null,
+      });
+      setProbeConfig(updated);
+      setEndpointSavedMsg("✓ 已保存为默认镜像配置");
+    } catch (ex: any) {
+      setErr(ex.message || String(ex));
+    } finally {
+      setSavingEndpoint(false);
+    }
+  }
+
+  async function handleValidateLocalDir() {
+    if (!localModelPath.trim()) {
+      setLocalValidateErr("请先填写本机模型文件夹路径");
+      return;
+    }
+    setValidatingLocal(true);
+    setLocalValidation(null);
+    setLocalValidateErr("");
+    try {
+      const res = await api.validateLocalModel(localModelPath.trim());
+      if (res.valid) {
+        setLocalValidation(res);
+      } else {
+        setLocalValidateErr(res.error || "该目录未识别为有效的 HuggingFace 权重目录");
+      }
+    } catch (ex: any) {
+      setLocalValidateErr(ex.message || String(ex));
+    } finally {
+      setValidatingLocal(false);
+    }
+  }
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
     setErr("");
     try {
-      if (source === "ollama") {
+      if (tab === "ollama") {
         const options: Record<string, any> = {
           temperature: Number(temperature),
           num_predict: Number(numPredict),
@@ -240,6 +509,46 @@ export function NewRunModal({
           question_id: questionId || undefined,
           label: label.trim() || undefined,
         });
+        onStarted(run);
+      } else if (tab === "pytorch-probe") {
+        if (!probePrompt.trim()) {
+          throw new Error("请输入探针提示词");
+        }
+        const body: StartProbeRunRequest = {
+          model_source: probeModelSource,
+          prompt: probePrompt,
+          apply_chat_template:
+            probeModelSource === "char_snapshot" ? false : applyChatTemplate,
+          max_new_tokens: Number(probeMaxNewTokens),
+          max_seq_len: Number(probeMaxSeqLen),
+          temperature: Number(probeTemperature),
+          dtype: probeDtype,
+          seed: Number(probeSeed),
+          question_id: questionId || null,
+          label: label.trim() || undefined,
+        };
+        if (probeModelSource === "hf_hub") {
+          if (!hfModelRef.trim()) {
+            throw new Error("请填写或选择 HuggingFace 模型仓库名（如 Qwen/Qwen2.5-0.5B-Instruct）");
+          }
+          body.model_ref = hfModelRef.trim();
+          if (hfEndpoint.trim()) body.hf_endpoint = hfEndpoint.trim();
+          if (hfRevision.trim()) body.revision = hfRevision.trim();
+          if (probeCacheDir.trim()) body.cache_dir = probeCacheDir.trim();
+        } else if (probeModelSource === "local_dir") {
+          if (!localModelPath.trim()) {
+            throw new Error("请填写本机权重目录路径");
+          }
+          body.model_ref = localModelPath.trim();
+        } else if (probeModelSource === "char_snapshot") {
+          if (!selectedSnapshotKey || !selectedSnapshotKey.includes("::")) {
+            throw new Error("请先选择一个工作台自训练权重快照");
+          }
+          const [sRunId, sTag] = selectedSnapshotKey.split("::");
+          body.snapshot_run_id = sRunId;
+          body.snapshot_tag = sTag;
+        }
+        const run = await api.startProbeRun(body);
         onStarted(run);
       } else {
         const run = await api.startTrainRun({
@@ -266,6 +575,13 @@ export function NewRunModal({
     }
   }
 
+  const labelPlaceholder =
+    tab === "ollama"
+      ? "例如：短文 34 字 / 长文 2600 字"
+      : tab === "pytorch-probe"
+      ? "例如：Qwen2.5-0.5B 指代消歧探针"
+      : "例如：lr=1e-2 对照组";
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
@@ -275,25 +591,44 @@ export function NewRunModal({
             : "▶ 发起一次新运行"}
         </h3>
         <div className="sub">
-          每次运行只属于一条数据链路，运行开始后配置即冻结存档。
+          每次运行只属于一条独立数据链路，运行开始后配置即冻结存档。
         </div>
 
-        {!cloneFrom && (
+        {!cloneFrom ? (
           <div className="tabs">
             <button
               type="button"
-              className={source === "ollama" ? "on-o" : ""}
-              onClick={() => setSource("ollama")}
+              className={tab === "ollama" ? "on-o" : ""}
+              onClick={() => setTab("ollama")}
             >
-              Ollama 推理观察
+              🟦 Ollama 推理耗时观察
             </button>
             <button
               type="button"
-              className={source === "pytorch" ? "on-p" : ""}
-              onClick={() => setSource("pytorch")}
+              className={tab === "pytorch-probe" ? "on-p" : ""}
+              onClick={() => setTab("pytorch-probe")}
             >
-              PyTorch 小型训练实验
+              🟧 PyTorch 内部探针（注意力与激活）
             </button>
+            <button
+              type="button"
+              className={tab === "pytorch-train" ? "on-p" : ""}
+              onClick={() => setTab("pytorch-train")}
+            >
+              🟧 PyTorch 小型训练实验
+            </button>
+          </div>
+        ) : (
+          <div className="note info" style={{ marginBottom: 12 }}>
+            当前克隆模式：
+            <b>
+              {tab === "ollama"
+                ? "🟦 Ollama 推理耗时观察"
+                : tab === "pytorch-probe"
+                ? "🟧 PyTorch 内部探针（注意力与激活）"
+                : "🟧 PyTorch 小型训练实验"}
+            </b>
+            （已完整复制 {cloneFrom.spec.id} 的参数，请只修改你要检验的唯一变量）
           </div>
         )}
 
@@ -315,17 +650,17 @@ export function NewRunModal({
               <input
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
-                placeholder={source === "ollama" ? "例如：短文 34 字 / 长文 2600 字" : "例如：lr=1e-2 对照组"}
+                placeholder={labelPlaceholder}
               />
             </div>
           </div>
 
-          {source === "ollama" ? (
+          {tab === "ollama" && (
             <>
               {!system?.ollama.connected && (
                 <div className="note warn" style={{ marginBottom: 10 }}>
                   当前未连接到本机 Ollama 服务（{system?.ollama.url || "127.0.0.1:11434"}
-                  ）。请先点击顶栏「启动 Ollama」或打开 Ollama 应用。
+                  ）。请先点击顶栏「一键启动」或打开 Ollama 应用。
                 </div>
               )}
               <div className="grid g2">
@@ -354,7 +689,9 @@ export function NewRunModal({
                 <div className="field">
                   <label>思考模式 (Qwen3 think 参数)</label>
                   <select value={thinkMode} onChange={(e) => setThinkMode(e.target.value)}>
-                    <option value="false">关闭思考（直接输出回答，便于纯粹比较输入/输出耗时）</option>
+                    <option value="false">
+                      关闭思考（直接输出回答，便于纯粹比较输入/输出耗时）
+                    </option>
                     <option value="true">开启思考（同时采集 thinking 与 response）</option>
                     <option value="default">跟随模型默认</option>
                   </select>
@@ -370,7 +707,7 @@ export function NewRunModal({
                       style={{ color: "var(--ollama)" }}
                       onClick={(e) => {
                         e.preventDefault();
-                        setPrompt(SHORT_PROMPT_SAMPLE);
+                        setOllamaPrompt(SHORT_PROMPT_SAMPLE);
                         setLabel("短文输入");
                       }}
                     >
@@ -381,7 +718,7 @@ export function NewRunModal({
                       style={{ color: "var(--ollama)" }}
                       onClick={(e) => {
                         e.preventDefault();
-                        setPrompt(LONG_PROMPT_SAMPLE);
+                        setOllamaPrompt(LONG_PROMPT_SAMPLE);
                         setLabel("长文输入");
                       }}
                     >
@@ -392,7 +729,7 @@ export function NewRunModal({
                 <textarea
                   rows={5}
                   value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
+                  onChange={(e) => setOllamaPrompt(e.target.value)}
                   required
                 />
               </div>
@@ -441,7 +778,404 @@ export function NewRunModal({
                 />
               </div>
             </>
-          ) : (
+          )}
+
+          {tab === "pytorch-probe" && (
+            <>
+              {!system?.pytorch.available && (
+                <div className="note bad" style={{ marginBottom: 10 }}>
+                  {system?.pytorch.error || "PyTorch 尚未就绪"}
+                </div>
+              )}
+              {probeConfig &&
+                !probeConfig.transformers.available &&
+                probeModelSource !== "char_snapshot" && (
+                  <div className="note warn" style={{ marginBottom: 10 }}>
+                    检测到 transformers 未就绪（
+                    {probeConfig.transformers.error || "未安装 transformers"}
+                    ）。你仍可切换到「工作台自训练快照」离线探查注意力与激活，或安装
+                    transformers 后探查 HuggingFace 模型。
+                  </div>
+                )}
+
+              <div className="field">
+                <label>权重来源 (model_source)</label>
+                <div className="chip-list">
+                  <span
+                    className={`chip ${probeModelSource === "hf_hub" ? "on-p" : ""}`}
+                    onClick={() => setProbeModelSource("hf_hub")}
+                  >
+                    🌐 按模型名自动拉取 / 读取缓存 (hf_hub)
+                  </span>
+                  <span
+                    className={`chip ${probeModelSource === "local_dir" ? "on-p" : ""}`}
+                    onClick={() => setProbeModelSource("local_dir")}
+                  >
+                    📁 本机权重文件夹 (local_dir)
+                  </span>
+                  <span
+                    className={`chip ${
+                      probeModelSource === "char_snapshot" ? "on-p" : ""
+                    }`}
+                    onClick={() => {
+                      setProbeModelSource("char_snapshot");
+                      if (probePrompt === PROBE_PROMPT_SAMPLE) {
+                        setProbePrompt(CHAR_SNAP_PROMPT_SAMPLE);
+                      }
+                    }}
+                  >
+                    ⚡ 工作台自训练快照 (char_snapshot · 秒级离线)
+                  </span>
+                </div>
+              </div>
+
+              {probeModelSource === "hf_hub" && (
+                <div
+                  style={{
+                    background: "var(--panel2)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 8,
+                    padding: "10px 12px",
+                    marginBottom: 10,
+                  }}
+                >
+                  <div className="grid g2">
+                    <div className="field" style={{ marginBottom: 6 }}>
+                      <label>快速选择推荐模型预设</label>
+                      <select
+                        value={
+                          presets.some((p) => p.repo_id === hfModelRef)
+                            ? hfModelRef
+                            : "__custom__"
+                        }
+                        onChange={(e) => {
+                          if (e.target.value !== "__custom__") {
+                            setHfModelRef(e.target.value);
+                          }
+                        }}
+                      >
+                        {presets.map((p) => (
+                          <option key={p.repo_id} value={p.repo_id}>
+                            {p.repo_id} — {p.description}
+                          </option>
+                        ))}
+                        <option value="__custom__">自定义 HuggingFace 模型 ID…</option>
+                      </select>
+                    </div>
+                    <div className="field" style={{ marginBottom: 6 }}>
+                      <label>模型仓库 ID（可自由编辑，本地已缓存则直接秒读）</label>
+                      <input
+                        value={hfModelRef}
+                        onChange={(e) => setHfModelRef(e.target.value)}
+                        placeholder="例如 Qwen/Qwen3-0.6B 或 Qwen/Qwen2.5-0.5B-Instruct"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid" style={{ gridTemplateColumns: "1fr auto", alignItems: "end", gap: 8 }}>
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                        <span>HF 下载源 / 镜像地址 (hf_endpoint)</span>
+                        <span style={{ display: "flex", gap: 10 }}>
+                          <a
+                            href="#mirror"
+                            style={{ color: "var(--torch)" }}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              setHfEndpoint("https://hf-mirror.com");
+                              setEndpointSavedMsg("");
+                            }}
+                          >
+                            国内镜像加速 (hf-mirror.com)
+                          </a>
+                          <a
+                            href="#official"
+                            style={{ color: "var(--torch)" }}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              setHfEndpoint("https://huggingface.co");
+                              setEndpointSavedMsg("");
+                            }}
+                          >
+                            官方源 (huggingface.co)
+                          </a>
+                        </span>
+                      </label>
+                      <input
+                        value={hfEndpoint}
+                        onChange={(e) => {
+                          setHfEndpoint(e.target.value);
+                          setEndpointSavedMsg("");
+                        }}
+                        placeholder="https://hf-mirror.com"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ height: 31 }}
+                      disabled={savingEndpoint || !hfEndpoint.trim()}
+                      onClick={handleSaveProbeConfig}
+                    >
+                      {savingEndpoint ? "保存中…" : "保存为默认源"}
+                    </button>
+                  </div>
+
+                  <div
+                    className="grid g2"
+                    style={{ marginTop: 8 }}
+                  >
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>指定缓存目录 cache_dir（可选，留空用默认 HF 缓存）</label>
+                      <input
+                        value={probeCacheDir}
+                        onChange={(e) => setProbeCacheDir(e.target.value)}
+                        placeholder="留空使用系统默认 ~/.cache/huggingface"
+                      />
+                    </div>
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>指定分支或 Commit 哈希 revision（可选）</label>
+                      <input
+                        value={hfRevision}
+                        onChange={(e) => setHfRevision(e.target.value)}
+                        placeholder="默认 main"
+                      />
+                    </div>
+                  </div>
+
+                  {endpointSavedMsg && (
+                    <div className="mini" style={{ color: "var(--ok)", marginTop: 6 }}>
+                      {endpointSavedMsg}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {probeModelSource === "local_dir" && (
+                <div
+                  style={{
+                    background: "var(--panel2)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 8,
+                    padding: "10px 12px",
+                    marginBottom: 10,
+                  }}
+                >
+                  <div
+                    className="grid"
+                    style={{ gridTemplateColumns: "1fr auto", alignItems: "end", gap: 8 }}
+                  >
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>
+                        本机 HuggingFace 权重文件夹（需含 config.json 与 safetensors/bin 权重）
+                      </label>
+                      <input
+                        value={localModelPath}
+                        onChange={(e) => {
+                          setLocalModelPath(e.target.value);
+                          setLocalValidation(null);
+                          setLocalValidateErr("");
+                        }}
+                        placeholder="例如 E:\Models\Qwen2.5-0.5B-Instruct"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ height: 31 }}
+                      disabled={validatingLocal}
+                      onClick={handleValidateLocalDir}
+                    >
+                      {validatingLocal ? "校验中…" : "校验目录"}
+                    </button>
+                  </div>
+                  {localValidation && (
+                    <div className="note ok" style={{ marginTop: 8 }}>
+                      ✓ 识别成功：
+                      <b>
+                        {localValidation.architectures?.[0] || localValidation.model_type}
+                      </b>{" "}
+                      · {localValidation.num_hidden_layers} 层 ×{" "}
+                      {localValidation.num_attention_heads} 头 · d=
+                      {localValidation.hidden_size} · 词表 {localValidation.vocab_size} ·
+                      权重文件 {localValidation.weight_files.length} 个 · 指纹{" "}
+                      <code>{localValidation.fingerprint.slice(0, 10)}…</code>
+                    </div>
+                  )}
+                  {localValidateErr && (
+                    <div className="note bad" style={{ marginTop: 8 }}>
+                      {localValidateErr}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {probeModelSource === "char_snapshot" && (
+                <div
+                  style={{
+                    background: "var(--panel2)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 8,
+                    padding: "10px 12px",
+                    marginBottom: 10,
+                  }}
+                >
+                  {charSnapshots.length === 0 ? (
+                    <div className="note warn">
+                      当前还没有已保存的工作台训练快照。请先切到「🟧 PyTorch 小型训练实验」跑几百步（约数秒），生成的{" "}
+                      <code>snap_init / snap_best / snap_final</code> 即可在此离线秒级探查内部注意力与激活！
+                    </div>
+                  ) : (
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>
+                        选择工作台自训练模型快照（离线 1 秒加载，可对比训练前 snap_init 与收敛后 snap_best 的注意力演化！）
+                      </label>
+                      <select
+                        value={selectedSnapshotKey}
+                        onChange={(e) => setSelectedSnapshotKey(e.target.value)}
+                      >
+                        {charSnapshots.map((s) => {
+                          const k = `${s.run_id}::${s.snapshot_tag}`;
+                          return (
+                            <option key={k} value={k}>
+                              {s.run_id} · {s.run_label || s.model_name} · {s.snapshot_tag} (
+                              {s.file}, {s.size_kb.toFixed(0)} KB)
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="field">
+                <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <span>探针输入提示词（当前 {probePrompt.length} 字符）</span>
+                  <span style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                    <a
+                      href="#pronoun"
+                      style={{ color: "var(--torch)" }}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setProbePrompt(PROBE_PROMPT_SAMPLE);
+                      }}
+                    >
+                      示例：代词指代句
+                    </a>
+                    <a
+                      href="#sky"
+                      style={{ color: "var(--torch)" }}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setProbePrompt("用一句话解释：为什么白天天空是蓝色的？");
+                      }}
+                    >
+                      示例：简短物理问答
+                    </a>
+                    <a
+                      href="#poem"
+                      style={{ color: "var(--torch)" }}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setProbePrompt(CHAR_SNAP_PROMPT_SAMPLE);
+                      }}
+                    >
+                      示例：古诗句（适配训练快照）
+                    </a>
+                  </span>
+                </label>
+                <textarea
+                  rows={3}
+                  value={probePrompt}
+                  onChange={(e) => setProbePrompt(e.target.value)}
+                  required
+                />
+              </div>
+
+              {probeModelSource !== "char_snapshot" && (
+                <div style={{ marginBottom: 10, display: "flex", alignItems: "center", gap: 8 }}>
+                  <label
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: 12,
+                      cursor: "pointer",
+                      color: "var(--text)",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={applyChatTemplate}
+                      onChange={(e) => setApplyChatTemplate(e.target.checked)}
+                    />
+                    套用模型的对话模板 (apply_chat_template，Instruct 模型推荐勾选；纯续写观测可取消勾选)
+                  </label>
+                </div>
+              )}
+
+              <div className="grid" style={{ gridTemplateColumns: "repeat(5, 1fr)" }}>
+                <div className="field">
+                  <label>生成步数 (max_new_tokens)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={128}
+                    value={probeMaxNewTokens}
+                    onChange={(e) => setProbeMaxNewTokens(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>最大序列 (max_seq_len)</label>
+                  <input
+                    type="number"
+                    min={16}
+                    max={1024}
+                    value={probeMaxSeqLen}
+                    onChange={(e) => setProbeMaxSeqLen(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>精度 (dtype)</label>
+                  <select
+                    value={probeDtype}
+                    onChange={(e) => setProbeDtype(e.target.value)}
+                  >
+                    <option value="auto">auto（自动）</option>
+                    <option value="float16">float16</option>
+                    <option value="bfloat16">bfloat16</option>
+                    <option value="float32">float32</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>温度 (temperature)</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min={0}
+                    value={probeTemperature}
+                    onChange={(e) => setProbeTemperature(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>随机种子 (seed)</label>
+                  <input
+                    type="number"
+                    value={probeSeed}
+                    onChange={(e) => setProbeSeed(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="mini" style={{ marginBottom: 10 }}>
+                链路说明：探针在独立 PyTorch 子进程中强制使用 <code>eager attention</code>{" "}
+                与前向钩子提取真实注意力矩阵和逐层激活统计，绝不混同于 Ollama 推理链路。
+              </div>
+            </>
+          )}
+
+          {tab === "pytorch-train" && (
             <>
               {!system?.pytorch.available && (
                 <div className="note bad" style={{ marginBottom: 10 }}>
@@ -452,10 +1186,12 @@ export function NewRunModal({
                 <div className="field">
                   <label>训练语料</label>
                   <select value={datasetId} onChange={(e) => setDatasetId(e.target.value)}>
-                    {(system?.pytorch.datasets || [
-                      { id: "classical_cn", name: "古诗文选集（内置）" },
-                      { id: "math_seq", name: "算术与等差数列（内置）" },
-                    ]).map((d) => (
+                    {(
+                      system?.pytorch.datasets || [
+                        { id: "classical_cn", name: "古诗文选集（内置）" },
+                        { id: "math_seq", name: "算术与等差数列（内置）" },
+                      ]
+                    ).map((d) => (
                       <option key={d.id} value={d.id}>
                         {d.name}
                       </option>
@@ -578,7 +1314,11 @@ export function NewRunModal({
             </>
           )}
 
-          {err && <div className="note bad" style={{ marginBottom: 10 }}>{err}</div>}
+          {err && (
+            <div className="note bad" style={{ marginBottom: 10 }}>
+              {err}
+            </div>
+          )}
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
             <button type="button" className="btn" onClick={onClose}>
               取消

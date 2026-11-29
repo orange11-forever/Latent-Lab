@@ -50,9 +50,11 @@
   - **参数变化曲线**：区间更新量 $\|\Delta\theta\|_2$ 与距初始权重距离 $\|\theta_t - \theta_0\|_2$
   - **关键步骤快照**（`init` / `best` / `diverged` / `final`）及各层权重分布统计、生成文本演变。
 
-### 3. 推理时，模型内部发生了哪些可测量的变化（PyTorch 推理探针 · `v0.2 规划`）
-- 针对可在 PyTorch 中加载权重的模型，按层采集激活分布，并导出 token 级注意力热力图（点选某个 token、层号与注意力头，查看权重分配）。
-- **明确解释边界**：界面固定提示——热力图展示的是权重数值分布，不能单凭它断言模型为什么给出某个答案。
+### 3. 推理时，模型内部发生了哪些可测量的变化（PyTorch 推理探针 · `v0.2 已支持`）
+- 支持三种权重来源：**本机 HuggingFace 权重文件夹**、**按模型名拉取（可配置 HF 镜像源如 `hf-mirror.com`）**，以及**工作台自训练产出的模型快照**。
+- 在独立子进程中以 `eager attention` + `forward hook` 采集逐层激活统计（`L2 范数`、`标准差`、`最大绝对值尖峰`、`稀疏度`）与全序列因果注意力张量 `[layer, head, query, key]`。
+- 支持点击任意 token 进行下钻（查看它对前文各位置的权重分配、各头归一化注意力熵、跨层隐藏状态范数及逐步生成的 Top-K 候选概率），并支持多次探针运行的层激活单变量对照。
+- **明确解释边界**：界面固定提示——热力图展示的是权重数值分布，既不代表 Ollama 同名模型的内部状态，也不能单凭它断言模型为什么给出某个答案。
 
 ---
 
@@ -96,9 +98,11 @@ flowchart LR
     end
     subgraph B["链路 B：PyTorch 实验子进程"]
         P1["字符级 Transformer 训练器<br/>（独立子进程隔离运行）"] --> P2["分层梯度 / 参数距离 / 快照采集"]
+        P3["PyTorch 推理内部探针<br/>（本地目录 / HF 镜像 / 训练快照）"] --> P4["逐层激活统计 + 因果注意力矩阵"]
     end
     O2 --> D[("data/runs/run-xxxx/<br/>spec.json + events.jsonl + artifacts/")]
     P2 --> D
+    P4 --> D
     D --> IDX[("latentlab.db<br/>SQLite 轻量索引（可从目录重建）")]
     D --> API["FastAPI 本地服务"]
     IDX --> API
@@ -114,6 +118,7 @@ Latent-Lab/
 │   ├── server.py          # FastAPI 路由与实时事件轮询 / SSE 流
 │   ├── store.py           # 运行目录读写、配置冻结、心跳检测与索引重建
 │   ├── ollama.py          # Ollama 状态探测、模型摘要记录与流式推理采集
+│   ├── probe.py           # PyTorch 独立推理探针（层激活、注意力矩阵与切片查询）
 │   ├── trainer.py         # PyTorch 独立训练子进程与分层梯度/快照探针
 │   ├── corpus.py          # 内置训练语料与 SHA-256 校验
 │   └── compare.py         # 单变量对照核验与跨链路防混规则
@@ -148,10 +153,10 @@ Latent-Lab/
 git clone https://github.com/orange11-forever/Latent-Lab.git
 cd Latent-Lab
 
-# 创建虚拟环境并安装基础依赖
+# 创建虚拟环境并安装基础依赖（含 FastAPI / Transformers / Safetensors 等）
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install fastapi "uvicorn[standard]" httpx pywebview numpy pytest
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
 # 安装 PyTorch（NVIDIA CUDA 12.8 示例；若仅使用 CPU 可去掉 --index-url 参数）
 .\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu128
@@ -213,6 +218,6 @@ cd ..
 ## 路线图
 
 - [x] **v0.1**：Ollama 流式推理统计与三段耗时对照、PyTorch 独立子进程训练（损失 / 分层梯度 / 参数距离 / 权重快照）、问题-猜想-单变量核验-结论闭环、崩溃恢复与目录级持久化、桌面端封装
-- [ ] **v0.2**：PyTorch 推理内部探针——逐层激活统计、注意力权重热力图与 token 级交互下钻（支持小型开源权重如 Qwen2.5-0.5B / GPT-2）
-- [ ] **v0.3**：快照间逐层参数差异回放、更多本地模型与自定义数据集接入、一键打包独立可执行程序
-- [ ] **v0.4**：批量单变量扫参向导与离线 Markdown 实验报告导出
+- [x] **v0.2**：PyTorch 推理内部探针——支持本地权重文件夹 / HF 镜像源 / 自训练快照加载，逐层激活统计、头熵矩阵、注意力热力图与 token 级交互下钻、层激活单变量对照
+- [ ] **v0.3**：训练快照间逐层权重差异回放与跨步注意力演化对比、Ollama 自动预热与多轮重复统计、学习率调度器扩展
+- [ ] **v0.4**：批量单变量扫参向导、离线自包含实验包导出与独立可执行程序打包

@@ -2,7 +2,12 @@ import { useEffect, useState } from "react";
 import { api } from "../api";
 import { EChart, RUN_COLORS } from "../components/EChart";
 import { fmtNum, fmtSec, SourceBadge, StatusBadge } from "../components/Formatters";
-import type { CompareResult, RunRecord } from "../types";
+import type {
+  CompareResult,
+  ExperimentMode,
+  ProbeLayerActivation,
+  RunRecord,
+} from "../types";
 
 export function CompareView({
   mode,
@@ -11,13 +16,23 @@ export function CompareView({
   onOpenRun,
   onCloneRun,
 }: {
-  mode: "ollama" | "pytorch";
+  mode: "ollama" | "pytorch" | ExperimentMode;
   allRuns: RunRecord[];
   initialRunIds: string[];
   onOpenRun: (rid: string) => void;
   onCloneRun: (run: RunRecord) => void;
 }) {
-  const candidates = allRuns.filter((r) => r.spec.source === mode);
+  const effectiveMode: ExperimentMode =
+    mode === "pytorch" ? "pytorch-train" : mode;
+
+  const candidates = allRuns.filter((r) => {
+    if (effectiveMode === "ollama") return r.spec.source === "ollama";
+    if (effectiveMode === "pytorch-probe") {
+      return r.spec.source === "pytorch" && r.spec.kind === "inference";
+    }
+    return r.spec.source === "pytorch" && r.spec.kind !== "inference";
+  });
+
   const [selectedIds, setSelectedIds] = useState<string[]>(() => {
     const validInit = initialRunIds.filter((id) =>
       candidates.some((c) => c.spec.id === id)
@@ -35,25 +50,36 @@ export function CompareView({
     );
     if (validInit.length >= 2) {
       setSelectedIds(validInit);
-    } else if (selectedIds.length < 2 && candidates.length >= 2) {
-      setSelectedIds(candidates.slice(0, 2).map((r) => r.spec.id));
+      return;
     }
-  }, [mode, initialRunIds.join(","), candidates.length]);
+    setSelectedIds((prev) => {
+      const stillValid = prev.filter((id) =>
+        candidates.some((c) => c.spec.id === id)
+      );
+      if (stillValid.length >= 2) return stillValid;
+      return candidates
+        .slice(0, Math.min(3, candidates.length))
+        .map((r) => r.spec.id);
+    });
+  }, [effectiveMode, initialRunIds.join(","), candidates.length]);
 
   useEffect(() => {
-    if (selectedIds.length < 2) {
+    const validSelected = selectedIds.filter((id) =>
+      candidates.some((c) => c.spec.id === id)
+    );
+    if (validSelected.length < 2) {
       setCmp(null);
       return;
     }
     let alive = true;
     setErr("");
     api
-      .compareRuns(selectedIds)
+      .compareRuns(validSelected)
       .then((res) => {
         if (!alive) return;
         setCmp(res);
-        if (!heatRunId || !selectedIds.includes(heatRunId)) {
-          setHeatRunId(selectedIds[0]);
+        if (!heatRunId || !validSelected.includes(heatRunId)) {
+          setHeatRunId(validSelected[0]);
         }
       })
       .catch((e) => {
@@ -62,7 +88,7 @@ export function CompareView({
     return () => {
       alive = false;
     };
-  }, [selectedIds.join(",")]);
+  }, [effectiveMode, selectedIds.join(",")]);
 
   function toggleRun(id: string) {
     setSelectedIds((prev) =>
@@ -70,30 +96,46 @@ export function CompareView({
     );
   }
 
+  const titleText =
+    effectiveMode === "ollama"
+      ? "推理耗时对照（Ollama 链路）"
+      : effectiveMode === "pytorch-probe"
+      ? "内部层激活对照（PyTorch 探针链路）"
+      : "训练曲线对照（PyTorch 训练链路）";
+
+  const subText =
+    effectiveMode === "ollama"
+      ? "核对两次推理的配置差异，并把耗时拆分为「加载 · 处理输入 · 生成输出」三段直接比较"
+      : effectiveMode === "pytorch-probe"
+      ? "核对两次 PyTorch 内部探针的单变量条件（如提示词变化、精度、训练前后快照），将逐层 L2 范数、异常尖峰与稀疏度叠放对照"
+      : "核对训练实验的单变量条件，将损失、梯度范数和参数移动曲线叠放在同一坐标系中比较";
+
+  const badgeSource = effectiveMode === "ollama" ? "ollama" : "pytorch";
+  const badgeKind =
+    effectiveMode === "pytorch-probe"
+      ? "inference"
+      : effectiveMode === "pytorch-train"
+      ? "training"
+      : undefined;
+
   return (
     <div>
       <h1>
-        <SourceBadge source={mode} />
-        <span>
-          {mode === "ollama"
-            ? "推理耗时对照（Ollama 链路）"
-            : "训练曲线对照（PyTorch 链路）"}
-        </span>
+        <SourceBadge source={badgeSource} kind={badgeKind} />
+        <span>{titleText}</span>
       </h1>
-      <div className="sub">
-        {mode === "ollama"
-          ? "核对两次推理的配置差异，并把耗时拆分为「加载 · 处理输入 · 生成输出」三段直接比较"
-          : "核对训练实验的单变量条件，将损失、梯度范数和参数移动曲线叠放在同一坐标系中比较"}
-      </div>
+      <div className="sub">{subText}</div>
 
       <div className="card" style={{ marginBottom: 14 }}>
         <h3>
           <span>选择参与对照的运行（至少选 2 次，当前已选 {selectedIds.length} 次）</span>
-          <span className="r mini">仅列出 {mode === "ollama" ? "Ollama" : "PyTorch"} 来源运行；两条数据链路绝不混叠</span>
+          <span className="r mini">
+            仅列出同链路同类型运行；Ollama 与 PyTorch 数据绝不混叠
+          </span>
         </h3>
         {candidates.length < 2 ? (
           <div className="note info">
-            当前来源下共有 {candidates.length} 次运行，至少完成 2 次运行后即可在此并排对照。
+            当前模式下共有 {candidates.length} 次运行，至少完成 2 次运行后即可在此进行单变量并排对照。
           </div>
         ) : (
           <div className="chip-list">
@@ -103,7 +145,9 @@ export function CompareView({
               return (
                 <span
                   key={r.spec.id}
-                  className={`chip ${on ? "on" : ""}`}
+                  className={`chip ${
+                    on ? (effectiveMode === "ollama" ? "on" : "on-p") : ""
+                  }`}
                   onClick={() => toggleRun(r.spec.id)}
                 >
                   {on && (
@@ -117,7 +161,9 @@ export function CompareView({
                     </span>
                   )}
                   <b>{r.spec.id}</b>
-                  <span>{r.meta.label || r.spec.model?.name}</span>
+                  <span>
+                    {r.meta.label || r.spec.model?.name || r.spec.model?.model_ref}
+                  </span>
                   <StatusBadge status={r.status.status} />
                 </span>
               );
@@ -149,8 +195,14 @@ export function CompareView({
             ))}
           </div>
 
-          {mode === "ollama" ? (
+          {effectiveMode === "ollama" ? (
             <OllamaCompareBody
+              cmp={cmp}
+              onOpenRun={onOpenRun}
+              onCloneRun={onCloneRun}
+            />
+          ) : effectiveMode === "pytorch-probe" ? (
+            <ProbeCompareBody
               cmp={cmp}
               onOpenRun={onOpenRun}
               onCloneRun={onCloneRun}
@@ -230,6 +282,245 @@ function ConfigDiffTable({
         ))}
       </tbody>
     </table>
+  );
+}
+
+function ProbeCompareBody({
+  cmp,
+  onOpenRun,
+  onCloneRun,
+}: {
+  cmp: CompareResult;
+  onOpenRun: (rid: string) => void;
+  onCloneRun: (r: RunRecord) => void;
+}) {
+  const [secondaryMetric, setSecondaryMetric] = useState<
+    "sparsity" | "std" | "rms"
+  >("sparsity");
+
+  // 汇总最长层标签轴，兼容同层数或不同层数对照
+  const longestActs: ProbeLayerActivation[] = cmp.runs.reduce(
+    (best: ProbeLayerActivation[], r) => {
+      const acts: ProbeLayerActivation[] =
+        cmp.series[r.spec.id]?.layer_activations ||
+        r.summary?.layer_activations ||
+        [];
+      return acts.length > best.length ? acts : best;
+    },
+    []
+  );
+
+  const xLabels =
+    longestActs.length > 0
+      ? longestActs.map((a) => a.name)
+      : ["embed", "L0", "L1", "L2", "L3"];
+
+  function buildMetricSeries(
+    field: "l2_norm" | "max_abs" | "sparsity" | "std" | "rms"
+  ) {
+    return cmp.runs.map((r, idx) => {
+      const color = RUN_COLORS[idx % RUN_COLORS.length];
+      const acts: ProbeLayerActivation[] =
+        cmp.series[r.spec.id]?.layer_activations ||
+        r.summary?.layer_activations ||
+        [];
+      return {
+        name: `${r.spec.id} (${
+          r.meta.label || r.spec.model?.name || r.spec.model?.model_ref
+        })`,
+        type: "line" as const,
+        showSymbol: acts.length <= 16,
+        symbolSize: 5,
+        data: acts.map((a) => +(a[field] ?? 0).toFixed(4)),
+        lineStyle: { width: 1.9, color },
+        itemStyle: { color },
+      };
+    });
+  }
+
+  const l2Option = {
+    grid: { left: 52, right: 18, top: 32, bottom: 30 },
+    tooltip: { trigger: "axis" as const },
+    legend: { top: 0, textStyle: { color: "#8a95a5", fontSize: 11 } },
+    xAxis: {
+      type: "category" as const,
+      data: xLabels,
+      axisLabel: { color: "#8a95a5", fontSize: 10 },
+    },
+    yAxis: {
+      type: "value" as const,
+      name: "L2 范数",
+      scale: true,
+      splitLine: { lineStyle: { color: "#1f2733" } },
+    },
+    series: buildMetricSeries("l2_norm"),
+  };
+
+  const maxAbsOption = {
+    grid: { left: 52, right: 18, top: 32, bottom: 30 },
+    tooltip: { trigger: "axis" as const },
+    legend: { top: 0, textStyle: { color: "#8a95a5", fontSize: 11 } },
+    xAxis: {
+      type: "category" as const,
+      data: xLabels,
+      axisLabel: { color: "#8a95a5", fontSize: 10 },
+    },
+    yAxis: {
+      type: "value" as const,
+      name: "max_abs",
+      scale: true,
+      splitLine: { lineStyle: { color: "#1f2733" } },
+    },
+    series: buildMetricSeries("max_abs"),
+  };
+
+  const secondaryOption = {
+    grid: { left: 52, right: 18, top: 32, bottom: 30 },
+    tooltip: { trigger: "axis" as const },
+    legend: { top: 0, textStyle: { color: "#8a95a5", fontSize: 11 } },
+    xAxis: {
+      type: "category" as const,
+      data: xLabels,
+      axisLabel: { color: "#8a95a5", fontSize: 10 },
+    },
+    yAxis: {
+      type: "value" as const,
+      name:
+        secondaryMetric === "sparsity"
+          ? "稀疏度"
+          : secondaryMetric === "std"
+          ? "标准差"
+          : "RMS",
+      scale: secondaryMetric !== "sparsity",
+      axisLabel:
+        secondaryMetric === "sparsity"
+          ? { formatter: (v: number) => `${Math.round(v * 100)}%` }
+          : {},
+      splitLine: { lineStyle: { color: "#1f2733" } },
+    },
+    series: buildMetricSeries(secondaryMetric),
+  };
+
+  return (
+    <>
+      <div className="grid" style={{ gridTemplateColumns: "1.55fr 1fr" }}>
+        <div className="card">
+          <h3>逐层隐藏状态 L2 范数叠放对照 (l2_norm)</h3>
+          <EChart option={l2Option} height={275} />
+        </div>
+
+        <div className="card">
+          <h3>单变量配置差异核对</h3>
+          <ConfigDiffTable cmp={cmp} onOpenRun={onOpenRun} onCloneRun={onCloneRun} />
+          <table style={{ marginTop: 10 }}>
+            <thead>
+              <tr>
+                <th>运行</th>
+                <th className="num">输入/总 tok</th>
+                <th className="num">探针前向</th>
+                <th className="num">尖峰 max_abs</th>
+              </tr>
+            </thead>
+            <tbody>
+              {cmp.runs.map((r) => {
+                const sr = cmp.series[r.spec.id] || {};
+                const acts: ProbeLayerActivation[] =
+                  sr.layer_activations || r.summary?.layer_activations || [];
+                const peak = acts.reduce(
+                  (m, a) => Math.max(m, a.max_abs || 0),
+                  0
+                );
+                const pLen = sr.prompt_len ?? r.summary?.prompt_len ?? "—";
+                const tLen = sr.total_len ?? r.summary?.total_len ?? "—";
+                const fwdS =
+                  sr.timing?.probe_forward_s ??
+                  r.summary?.timing?.probe_forward_s;
+                return (
+                  <tr key={r.spec.id}>
+                    <td>{r.spec.id}</td>
+                    <td className="num">
+                      {pLen} / {tLen}
+                    </td>
+                    <td className="num">{fmtSec(fwdS)}</td>
+                    <td className="num">{peak > 0 ? fmtNum(peak, 2) : "—"}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="grid g2" style={{ marginTop: 14 }}>
+        <div className="card">
+          <h3>逐层激活最大绝对值对照 (max_abs · 异常尖峰观测)</h3>
+          <EChart option={maxAbsOption} height={240} />
+        </div>
+
+        <div className="card">
+          <h3>
+            <span>逐层激活分布特征对照</span>
+            <span className="r">
+              <select
+                value={secondaryMetric}
+                onChange={(e) =>
+                  setSecondaryMetric(e.target.value as "sparsity" | "std" | "rms")
+                }
+              >
+                <option value="sparsity">稀疏度 (sparsity)</option>
+                <option value="std">标准差 (std)</option>
+                <option value="rms">均方根 (rms)</option>
+              </select>
+            </span>
+          </h3>
+          <EChart option={secondaryOption} height={240} />
+        </div>
+      </div>
+
+      <div className="grid g2" style={{ marginTop: 14 }}>
+        {cmp.runs.map((r, idx) => {
+          const sr = cmp.series[r.spec.id] || {};
+          const genText =
+            sr.generated_text ?? r.summary?.generated_text ?? "（无生成文本）";
+          return (
+            <div key={r.spec.id} className="card">
+              <h3>
+                <span>
+                  <span
+                    style={{
+                      color: RUN_COLORS[idx % RUN_COLORS.length],
+                      marginRight: 6,
+                    }}
+                  >
+                    ■
+                  </span>
+                  {r.spec.id} ·{" "}
+                  {r.meta.label || r.spec.model?.name || r.spec.model?.model_ref}
+                </span>
+                <span className="r">
+                  <button
+                    className="btn sm"
+                    onClick={() => onOpenRun(r.spec.id)}
+                  >
+                    注意力热力图下钻 →
+                  </button>
+                </span>
+              </h3>
+              <div className="gen" style={{ maxHeight: 180, minHeight: 90 }}>
+                <div className="prompt">
+                  提示词：{r.spec.input?.raw_prompt || r.spec.input?.prompt}
+                </div>
+                {genText}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="note warn" style={{ marginTop: 14 }}>
+        <b>认知边界提示：</b>激活曲线差异反映的是不同输入或模型条件下的隐藏状态数值分布变化，不能单独作为模型高层语义因果机制的充分证明。
+      </div>
+    </>
   );
 }
 
