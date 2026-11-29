@@ -1,4 +1,4 @@
-"""FastAPI 本地服务：连接存储、Ollama 推理链路与 PyTorch 训练子进程。"""
+"""FastAPI 本地服务：连接存储、Ollama 推理链路、PyTorch 推理探针子进程与训练子进程。"""
 
 from __future__ import annotations
 
@@ -19,7 +19,19 @@ from pydantic import BaseModel, Field
 
 from .compare import compare_runs
 from .ollama import DEFAULT_URL, OllamaClient, OllamaRunner, build_spec as build_ollama_spec
-from .store import TERMINAL, Store, summarize
+from .probe import (
+    DEFAULT_HF_ENDPOINT,
+    PRESET_HF_MODELS,
+    ProbeManager,
+    build_probe_spec,
+    list_char_snapshots,
+    read_attention_slice,
+    read_probe_overview,
+    read_token_drilldown,
+    transformers_status,
+    validate_local_model_dir,
+)
+from .store import TERMINAL, Store, read_json, summarize, write_json
 from .trainer import TrainingManager, build_training_spec, torch_status
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -81,6 +93,35 @@ class TrainRunRequest(BaseModel):
     label: str | None = None
 
 
+class ProbeRunRequest(BaseModel):
+    model_source: str = "hf_hub"
+    model_ref: str | None = None
+    revision: str | None = None
+    hf_endpoint: str | None = None
+    cache_dir: str | None = None
+    snapshot_run_id: str | None = None
+    snapshot_tag: str | None = None
+    prompt: str
+    apply_chat_template: bool = False
+    max_new_tokens: int = 16
+    max_seq_len: int = 384
+    temperature: float = 0.0
+    dtype: str = "auto"
+    seed: int = 42
+    device: str | None = None
+    question_id: str | None = None
+    label: str | None = None
+
+
+class ProbeConfigUpdate(BaseModel):
+    hf_endpoint: str
+    cache_dir: str | None = None
+
+
+class LocalModelValidateRequest(BaseModel):
+    path: str
+
+
 class CompareRequest(BaseModel):
     run_ids: list[str]
 
@@ -95,8 +136,21 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     ollama_client = OllamaClient(os.environ.get("OLLAMA_HOST_URL", DEFAULT_URL))
     ollama_runner = OllamaRunner(ollama_client)
     train_mgr = TrainingManager(PROJECT_ROOT)
+    probe_mgr = ProbeManager(PROJECT_ROOT)
 
-    app = FastAPI(title="Latent Lab API", version="0.1.0")
+    settings_path = store.root / "settings.json"
+
+    def _load_settings() -> dict[str, Any]:
+        saved = read_json(settings_path, {}) or {}
+        default_ep = os.environ.get("HF_ENDPOINT") or DEFAULT_HF_ENDPOINT
+        hf_ep = (saved.get("hf_endpoint") or default_ep).strip().rstrip("/") or DEFAULT_HF_ENDPOINT
+        cache_dir = (saved.get("cache_dir") or "").strip() or None
+        return {"hf_endpoint": hf_ep, "cache_dir": cache_dir}
+
+    def _save_settings(data: dict[str, Any]) -> None:
+        write_json(settings_path, data)
+
+    app = FastAPI(title="Latent Lab API", version="0.2.0")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -107,13 +161,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     app.state.ollama_client = ollama_client
     app.state.ollama_runner = ollama_runner
     app.state.train_mgr = train_mgr
+    app.state.probe_mgr = probe_mgr
 
     # ---------- 系统状态 ----------
     @app.get("/api/system/status")
     def api_system_status() -> dict[str, Any]:
+        tf_st = transformers_status()
         return {
             "ollama": ollama_client.status(),
-            "pytorch": torch_status(),
+            "pytorch": {**torch_status(), "transformers": tf_st},
+            "transformers": tf_st,
             "data_dir": str(store.root),
         }
 
@@ -149,6 +206,42 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         store.rebuild_index()
         return {"ok": True, "questions": len(store.list_questions()), "runs": len(store.list_runs())}
 
+    # ---------- 推理探针配置与资源发现 ----------
+    @app.get("/api/probe/config")
+    def api_get_probe_config() -> dict[str, Any]:
+        s = _load_settings()
+        return {
+            "hf_endpoint": s["hf_endpoint"],
+            "cache_dir": s["cache_dir"],
+            "presets": PRESET_HF_MODELS,
+            "transformers": transformers_status(),
+        }
+
+    @app.post("/api/probe/config")
+    def api_set_probe_config(body: ProbeConfigUpdate) -> dict[str, Any]:
+        cur = _load_settings()
+        cur["hf_endpoint"] = body.hf_endpoint.strip().rstrip("/") or DEFAULT_HF_ENDPOINT
+        if "cache_dir" in body.model_fields_set:
+            cur["cache_dir"] = (body.cache_dir or "").strip() or None
+        _save_settings(cur)
+        return {
+            "hf_endpoint": cur["hf_endpoint"],
+            "cache_dir": cur["cache_dir"],
+            "presets": PRESET_HF_MODELS,
+            "transformers": transformers_status(),
+        }
+
+    @app.post("/api/probe/validate-local")
+    def api_validate_local_model(body: LocalModelValidateRequest) -> dict[str, Any]:
+        try:
+            return validate_local_model_dir(body.path)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.get("/api/probe/char-snapshots")
+    def api_list_char_snapshots() -> list[dict[str, Any]]:
+        return list_char_snapshots(store.runs_dir)
+
     # ---------- 问题 / 实验 ----------
     @app.get("/api/questions")
     def api_list_questions() -> list[dict[str, Any]]:
@@ -176,10 +269,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     # ---------- 运行记录 ----------
     @app.get("/api/runs")
-    def api_list_runs(question_id: str | None = None, source: str | None = None) -> list[dict[str, Any]]:
+    def api_list_runs(
+        question_id: str | None = None,
+        source: str | None = None,
+        kind: str | None = None,
+    ) -> list[dict[str, Any]]:
         runs = store.list_runs(question_id=question_id)
         if source:
             runs = [r for r in runs if r["spec"]["source"] == source]
+        if kind:
+            runs = [r for r in runs if r["spec"].get("kind") == kind]
         return runs
 
     @app.get("/api/runs/{rid}")
@@ -291,6 +390,32 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 pass
         return store.get_run(spec["id"])
 
+    @app.post("/api/runs/pytorch-probe")
+    def api_start_probe_run(body: ProbeRunRequest) -> dict[str, Any]:
+        cfg_settings = _load_settings()
+        req = {k: v for k, v in body.model_dump().items() if v is not None}
+        if "cache_dir" not in req and cfg_settings.get("cache_dir"):
+            req["cache_dir"] = cfg_settings["cache_dir"]
+        try:
+            spec_body = build_probe_spec(
+                req,
+                runs_dir=store.runs_dir,
+                default_hf_endpoint=cfg_settings["hf_endpoint"],
+            )
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(400, str(e)) from e
+
+        label = body.label or f"探针 · {spec_body['model']['name']} · {len(body.prompt.strip())} 字"
+        meta = {"question_id": body.question_id or None, "label": label, "note": ""}
+        spec = store.create_run(spec_body, meta)
+        probe_mgr.start(store.run_dir(spec["id"]), spec)
+        if body.question_id:
+            try:
+                store.update_question(body.question_id, {})
+            except KeyError:
+                pass
+        return store.get_run(spec["id"])
+
     @app.post("/api/runs/{rid}/cancel")
     def api_cancel_run(rid: str) -> dict[str, Any]:
         try:
@@ -299,9 +424,39 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(404, f"找不到运行 {rid}") from e
         if run["spec"]["source"] == "ollama":
             ollama_runner.cancel(rid)
+        elif run["spec"].get("kind") == "inference":
+            probe_mgr.cancel(rid, store.run_dir(rid))
         else:
             train_mgr.cancel(rid, store.run_dir(rid))
         return store.get_run(rid)
+
+    @app.get("/api/runs/{rid}/probe/overview")
+    def api_probe_overview(rid: str) -> dict[str, Any]:
+        try:
+            rdir = store.run_dir(rid)
+            return read_probe_overview(rdir)
+        except (KeyError, FileNotFoundError) as e:
+            raise HTTPException(404, str(e)) from e
+
+    @app.get("/api/runs/{rid}/probe/attention")
+    def api_probe_attention(rid: str, layer: int = 0, head: int = 0) -> dict[str, Any]:
+        try:
+            rdir = store.run_dir(rid)
+            return read_attention_slice(rdir, layer=layer, head=head)
+        except (KeyError, FileNotFoundError) as e:
+            raise HTTPException(404, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.get("/api/runs/{rid}/probe/token")
+    def api_probe_token(rid: str, pos: int = 0, layer: int | None = None) -> dict[str, Any]:
+        try:
+            rdir = store.run_dir(rid)
+            return read_token_drilldown(rdir, pos=pos, layer=layer)
+        except (KeyError, FileNotFoundError) as e:
+            raise HTTPException(404, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
 
     @app.post("/api/runs/compare")
     def api_compare(body: CompareRequest) -> dict[str, Any]:
@@ -315,7 +470,26 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 evs = store.all_events(rid)
                 r["summary"] = summarize(r["spec"], evs)
                 runs.append(r)
-                if r["spec"]["source"] == "pytorch":
+                if r["spec"]["source"] == "pytorch" and r["spec"].get("kind") == "inference":
+                    ov = read_json(store.run_dir(rid) / "artifacts" / "probe_overview.json")
+                    if ov:
+                        series_by_run[rid] = {
+                            "layer_activations": ov["layer_activations"],
+                            "timing": ov["timing"],
+                            "generated_text": ov["generated_text"],
+                            "prompt_len": ov["prompt_len"],
+                            "total_len": ov["total_len"],
+                        }
+                    else:
+                        chunks = [e for e in evs if e.get("type") == "chunk"]
+                        series_by_run[rid] = {
+                            "layer_activations": [],
+                            "timing": {},
+                            "generated_text": "".join(c["text"] for c in chunks if c.get("channel") == "response"),
+                            "prompt_len": 0,
+                            "total_len": 0,
+                        }
+                elif r["spec"]["source"] == "pytorch":
                     series_by_run[rid] = {
                         "steps": [
                             {"step": e["step"], "t": e["t"], "loss": e.get("loss"), "grad_norm": e.get("grad_norm"), "layers": e.get("layers")}
