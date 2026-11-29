@@ -496,8 +496,8 @@ textarea:focus {
   z-index: 50;
 }
 .modal {
-  width: 680px;
-  max-width: 94vw;
+  width: 750px;
+  max-width: 95vw;
   max-height: 90vh;
   overflow-y: auto;
   background: var(--panel);
@@ -513,12 +513,13 @@ textarea:focus {
 }
 .tabs button {
   flex: 1;
-  padding: 8px 12px;
+  padding: 8px 10px;
   border-radius: 7px;
   border: 1px solid var(--border);
   background: var(--panel2);
   color: var(--muted);
   font: inherit;
+  font-size: 12px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -552,4 +553,105 @@ textarea:focus {
 .chip.on {
   border-color: var(--ollama);
   background: rgba(76, 154, 255, 0.14);
+}
+.chip.on-p {
+  border-color: var(--torch);
+  background: rgba(255, 159, 67, 0.16);
+  color: #ffd6ad;
+}
+
+/* PyTorch 内部探针：交互式 Token 条带与多头熵矩阵 */
+.sel-row {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+
+.tokens {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.tok {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--panel2);
+  font-family: Consolas, "Cascadia Mono", "Microsoft YaHei UI", monospace;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.12s, transform 0.1s;
+}
+.tok:hover {
+  border-color: #4f5f76;
+}
+.tok .tok-idx {
+  font-size: 9px;
+  color: var(--dim);
+  font-family: "Segoe UI", sans-serif;
+}
+.tok.gen {
+  border-style: dashed;
+  border-color: rgba(63, 207, 142, 0.45);
+}
+.tok.masked {
+  opacity: 0.42;
+  background: #10151d;
+}
+.tok.sel {
+  border-color: var(--torch) !important;
+  box-shadow: 0 0 0 1px var(--torch);
+  color: #ffe0bf;
+  font-weight: 600;
+}
+
+.hgrid {
+  display: grid;
+  gap: 4px;
+}
+.hcell {
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  min-height: 28px;
+  padding: 2px 4px;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  cursor: pointer;
+  color: rgba(255, 255, 255, 0.82);
+  transition: transform 0.1s, border-color 0.12s;
+}
+.hcell:hover {
+  border-color: rgba(255, 159, 67, 0.7);
+}
+.hcell.sel {
+  outline: 2px solid var(--torch);
+  outline-offset: 1px;
+  font-weight: 700;
+}
+
+.prob-bar-track {
+  width: 100%;
+  height: 8px;
+  background: var(--panel3);
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid #1e2632;
+}
+.prob-bar-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, rgba(255, 159, 67, 0.55), var(--torch));
 }

@@ -12,9 +12,21 @@ export function fmtNum(v: number | null | undefined, digits = 3): string {
   return v.toFixed(digits);
 }
 
-export function SourceBadge({ source }: { source: "ollama" | "pytorch" | string }) {
+export function SourceBadge({
+  source,
+  kind,
+}: {
+  source: "ollama" | "pytorch" | string;
+  kind?: "inference" | "training" | string;
+}) {
   if (source === "ollama") {
     return <span className="src o">Ollama</span>;
+  }
+  if (kind === "inference") {
+    return <span className="src p">PyTorch · 探针</span>;
+  }
+  if (kind === "training") {
+    return <span className="src p">PyTorch · 训练</span>;
   }
   return <span className="src p">PyTorch</span>;
 }
@@ -75,6 +87,63 @@ export function ProvenanceBar({ run }: { run: RunRecord }) {
       </div>
     );
   }
+
+  if (s.kind === "inference") {
+    const modelRef =
+      s.model?.model_ref || s.model?.name || run.summary?.model?.name || "未知模型";
+    const hashRaw =
+      s.model?.commit_hash ||
+      s.model?.fingerprint ||
+      run.summary?.model?.commit_hash ||
+      run.summary?.model?.fingerprint ||
+      "";
+    const hashShort = hashRaw ? String(hashRaw).slice(0, 10) : "";
+    const snapStep =
+      s.model?.snapshot_step ?? run.summary?.model?.snapshot_step ?? null;
+    const attnImpl =
+      s.capture?.attn_implementation ||
+      s.model?.attn_implementation ||
+      "eager";
+    const dtype =
+      run.summary?.model?.dtype || s.model?.dtype || s.config?.dtype || "auto";
+    const device =
+      run.summary?.model?.device || s.environment?.device || "cpu";
+    const srcKind =
+      s.model?.model_source === "local_dir"
+        ? "本机目录"
+        : s.model?.model_source === "char_snapshot"
+        ? `自训练快照 ${s.model?.snapshot_run_id || ""}${
+            s.model?.snapshot_tag ? `/${s.model.snapshot_tag}` : ""
+          }${snapStep !== null ? ` @步${snapStep}` : ""}`
+        : "HF Hub / 缓存";
+
+    return (
+      <div className="prov">
+        <span>
+          <b>来源</b> PyTorch {s.environment?.torch_version || ""}
+          {s.environment?.transformers_version
+            ? ` + transformers ${s.environment.transformers_version}`
+            : ""}{" "}
+          · {device}
+          {s.environment?.gpu_name ? ` (${s.environment.gpu_name})` : ""}
+        </span>
+        <span>
+          <b>模型引用</b> {modelRef}
+          {hashShort ? ` @ ${hashShort}` : ""} ({srcKind})
+        </span>
+        <span>
+          <b>采集</b> attn_implementation: {attnImpl} · {dtype}
+        </span>
+        <span>
+          <b>运行编号</b> {s.id}
+        </span>
+        <span>
+          <b>种子</b> {s.config?.seed ?? "—"}
+        </span>
+      </div>
+    );
+  }
+
   const sha = s.input?.sha256 ? String(s.input.sha256).slice(0, 8) : "";
   return (
     <div className="prov">

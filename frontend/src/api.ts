@@ -1,9 +1,16 @@
 import type {
+  AttentionSlice,
+  CharSnapshotItem,
   CompareResult,
+  LocalModelValidation,
   OllamaStatus,
+  ProbeConfig,
+  ProbeOverview,
   Question,
   RunRecord,
+  StartProbeRunRequest,
   SystemStatus,
+  TokenDrilldown,
 } from "./types";
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -45,10 +52,11 @@ export const api = {
   patchQuestion: (qid: string, body: Partial<Question>) =>
     req<Question>(`/api/questions/${qid}`, { method: "PATCH", body: JSON.stringify(body) }),
 
-  listRuns: (params?: { question_id?: string; source?: string }) => {
+  listRuns: (params?: { question_id?: string; source?: string; kind?: string }) => {
     const sp = new URLSearchParams();
     if (params?.question_id) sp.set("question_id", params.question_id);
     if (params?.source) sp.set("source", params.source);
+    if (params?.kind) sp.set("kind", params.kind);
     const qs = sp.toString();
     return req<RunRecord[]>(`/api/runs${qs ? `?${qs}` : ""}`);
   },
@@ -66,6 +74,11 @@ export const api = {
     req<RunRecord>("/api/runs/ollama", { method: "POST", body: JSON.stringify(body) }),
   startTrainRun: (body: Record<string, any>) =>
     req<RunRecord>("/api/runs/pytorch-train", { method: "POST", body: JSON.stringify(body) }),
+  startProbeRun: (body: StartProbeRunRequest) =>
+    req<RunRecord>("/api/runs/pytorch-probe", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   cancelRun: (rid: string) =>
     req<RunRecord>(`/api/runs/${rid}/cancel`, { method: "POST" }),
   compareRuns: (run_ids: string[]) =>
@@ -73,4 +86,24 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ run_ids }),
     }),
+
+  // PyTorch 内部探针配置、校验与下钻查询
+  getProbeConfig: () => req<ProbeConfig>("/api/probe/config"),
+  setProbeConfig: (body: { hf_endpoint: string; cache_dir?: string | null }) =>
+    req<ProbeConfig>("/api/probe/config", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  validateLocalModel: (path: string) =>
+    req<LocalModelValidation>("/api/probe/validate-local", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  listCharSnapshots: () => req<CharSnapshotItem[]>("/api/probe/char-snapshots"),
+  getProbeOverview: (rid: string) =>
+    req<ProbeOverview>(`/api/runs/${rid}/probe/overview`),
+  getProbeAttention: (rid: string, layer: number, head: number) =>
+    req<AttentionSlice>(`/api/runs/${rid}/probe/attention?layer=${layer}&head=${head}`),
+  getProbeToken: (rid: string, pos: number, layer: number) =>
+    req<TokenDrilldown>(`/api/runs/${rid}/probe/token?pos=${pos}&layer=${layer}`),
 };

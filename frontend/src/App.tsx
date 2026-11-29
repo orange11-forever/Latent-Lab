@@ -2,11 +2,11 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import { SourceBadge } from "./components/Formatters";
 import { NewQuestionModal, NewRunModal } from "./components/Modals";
-import type { Question, RunRecord, SystemStatus } from "./types";
+import type { ExperimentMode, Question, RunRecord, SystemStatus } from "./types";
 import { CompareView } from "./views/CompareView";
 import { DashboardView } from "./views/DashboardView";
+import { InternalsView } from "./views/InternalsView";
 import { QuestionsView } from "./views/QuestionsView";
-import { RoadmapV2View } from "./views/RoadmapV2View";
 import { RunDetailView } from "./views/RunDetailView";
 
 type Page =
@@ -14,8 +14,9 @@ type Page =
   | "questions"
   | "compare-ollama"
   | "compare-pytorch"
+  | "compare-probe"
   | "run-detail"
-  | "roadmap-v2";
+  | "internals";
 
 export function App() {
   const [system, setSystem] = useState<SystemStatus | null>(null);
@@ -31,7 +32,7 @@ export function App() {
   const [showNewQuestion, setShowNewQuestion] = useState(false);
   const [runModalState, setRunModalState] = useState<{
     open: boolean;
-    source?: "ollama" | "pytorch";
+    source?: "ollama" | "pytorch" | ExperimentMode;
     questionId?: string | null;
     cloneFrom?: RunRecord | null;
   }>({ open: false });
@@ -96,13 +97,41 @@ export function App() {
     setPage("questions");
   }
 
-  function openCompare(source: "ollama" | "pytorch", runIds: string[]) {
+  function openCompare(
+    source: "ollama" | "pytorch" | ExperimentMode,
+    runIds: string[]
+  ) {
     setCompareIds(runIds);
-    setPage(source === "ollama" ? "compare-ollama" : "compare-pytorch");
+    if (source === "ollama") {
+      setPage("compare-ollama");
+      return;
+    }
+    if (source === "pytorch-probe") {
+      setPage("compare-probe");
+      return;
+    }
+    if (source === "pytorch-train") {
+      setPage("compare-pytorch");
+      return;
+    }
+    const matched = runs.filter((r) => runIds.includes(r.spec.id));
+    if (
+      matched.length > 0 &&
+      matched.every(
+        (r) => r.spec.source === "pytorch" && r.spec.kind === "inference"
+      )
+    ) {
+      setPage("compare-probe");
+    } else {
+      setPage("compare-pytorch");
+    }
   }
 
   const ollamaOk = Boolean(system?.ollama.connected);
   const pt = system?.pytorch;
+  const probeRunCount = runs.filter(
+    (r) => r.spec.source === "pytorch" && r.spec.kind === "inference"
+  ).length;
 
   return (
     <div className="app">
@@ -221,15 +250,24 @@ export function App() {
             P
           </span>
         </button>
-
-        <div className="sec">模型内部（路线）</div>
         <button
-          className={`nav ${page === "roadmap-v2" ? "on" : ""}`}
-          onClick={() => setPage("roadmap-v2")}
+          className={`nav ${page === "compare-probe" ? "on" : ""}`}
+          onClick={() => setPage("compare-probe")}
+        >
+          🔬 内部激活对照
+          <span className="src p" style={{ marginLeft: "auto" }}>
+            P
+          </span>
+        </button>
+
+        <div className="sec">模型内部</div>
+        <button
+          className={`nav ${page === "internals" ? "on" : ""}`}
+          onClick={() => setPage("internals")}
         >
           ▦ 注意力与激活
-          <span className="tag" style={{ marginLeft: "auto" }}>
-            v2
+          <span className="src p" style={{ marginLeft: "auto" }}>
+            {probeRunCount > 0 ? probeRunCount : "P"}
           </span>
         </button>
 
@@ -243,12 +281,17 @@ export function App() {
               }`}
               style={{ fontSize: 12, padding: "5px 10px" }}
               onClick={() => openRun(r.spec.id)}
+              title={`${r.spec.id} (${r.spec.source} / ${r.spec.kind})`}
             >
               <span
                 className={`src ${r.spec.source === "ollama" ? "o" : "p"}`}
                 style={{ padding: "0 5px", fontSize: 10 }}
               >
-                {r.spec.source === "ollama" ? "O" : "P"}
+                {r.spec.source === "ollama"
+                  ? "O"
+                  : r.spec.kind === "inference"
+                  ? "P·探"
+                  : "P"}
               </span>
               <span
                 style={{
@@ -258,7 +301,7 @@ export function App() {
                 }}
               >
                 {r.spec.id.replace("run-00", "#")} ·{" "}
-                {r.meta.label || r.spec.model?.name}
+                {r.meta.label || r.spec.model?.name || r.spec.model?.model_ref}
               </span>
             </button>
           ))}
@@ -272,6 +315,7 @@ export function App() {
             questions={questions}
             onOpenRun={openRun}
             onOpenQuestion={openQuestion}
+            onOpenInternals={() => setPage("internals")}
             onNewRun={(source) => setRunModalState({ open: true, source })}
             onNewQuestion={() => setShowNewQuestion(true)}
           />
@@ -317,7 +361,23 @@ export function App() {
 
         {page === "compare-pytorch" && (
           <CompareView
-            mode="pytorch"
+            mode="pytorch-train"
+            allRuns={runs}
+            initialRunIds={compareIds}
+            onOpenRun={openRun}
+            onCloneRun={(run) =>
+              setRunModalState({
+                open: true,
+                cloneFrom: run,
+                questionId: run.meta.question_id,
+              })
+            }
+          />
+        )}
+
+        {page === "compare-probe" && (
+          <CompareView
+            mode="pytorch-probe"
             allRuns={runs}
             initialRunIds={compareIds}
             onOpenRun={openRun}
@@ -348,7 +408,23 @@ export function App() {
           />
         )}
 
-        {page === "roadmap-v2" && <RoadmapV2View />}
+        {page === "internals" && (
+          <InternalsView
+            runs={runs}
+            onNewProbeRun={() =>
+              setRunModalState({ open: true, source: "pytorch-probe" })
+            }
+            onOpenRun={openRun}
+            onCloneRun={(run) =>
+              setRunModalState({
+                open: true,
+                cloneFrom: run,
+                questionId: run.meta.question_id,
+              })
+            }
+            onOpenCompareProbe={(runIds) => openCompare("pytorch-probe", runIds)}
+          />
+        )}
       </main>
 
       {showNewQuestion && (
