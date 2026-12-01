@@ -8,7 +8,7 @@ import {
   SourceBadge,
   StatusBadge,
 } from "../components/Formatters";
-import type { CompareResult, Question, RunRecord, RunSource } from "../types";
+import type { CompareResult, ExperimentMode, Question, RunRecord, RunSource } from "../types";
 
 function groupForComparison(runs: RunRecord[]): RunRecord[][] {
   const groups = new Map<string, RunRecord[]>();
@@ -37,7 +37,7 @@ export function QuestionsView({
   selectedId: string | null;
   onSelectQuestion: (qid: string) => void;
   onNewQuestion: () => void;
-  onNewRunForQuestion: (qid: string, source?: "ollama" | "pytorch") => void;
+  onNewRunForQuestion: (qid: string, source?: ExperimentMode | "ollama" | "pytorch") => void;
   onCloneRun: (run: RunRecord) => void;
   onOpenRun: (rid: string) => void;
   onOpenCompare: (source: RunSource, runIds: string[]) => void;
@@ -149,13 +149,19 @@ export function QuestionsView({
                   <span className="r">
                     <button
                       className="btn sm"
-                      onClick={() => onNewRunForQuestion(detail.question.id, "ollama")}
+                      onClick={() => onNewRunForQuestion(detail.question.id)}
                     >
                       ＋ 推理运行
                     </button>
                     <button
                       className="btn sm"
-                      onClick={() => onNewRunForQuestion(detail.question.id, "pytorch")}
+                      onClick={() => onNewRunForQuestion(detail.question.id, "pytorch-probe")}
+                    >
+                      ＋ 内部探针
+                    </button>
+                    <button
+                      className="btn sm"
+                      onClick={() => onNewRunForQuestion(detail.question.id, "pytorch-train")}
                     >
                       ＋ PyTorch 训练
                     </button>

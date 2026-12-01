@@ -228,28 +228,28 @@ function TorchProbeRunBody({
               <tbody>
                 <tr>
                   <td>权重与分词器加载耗时 (load_s)</td>
-                  <td className="num">{fmtSec(run.summary?.timing?.load_s)}</td>
+                  <td className="num">{fmtSec(run.summary?.load_s ?? run.summary?.timing?.load_s)}</td>
                   <td>
                     <SourceBadge source="pytorch" kind="inference" /> 子进程计时
                   </td>
                 </tr>
                 <tr>
                   <td>生成阶段耗时 (generate_s)</td>
-                  <td className="num">{fmtSec(run.summary?.timing?.generate_s)}</td>
+                  <td className="num">{fmtSec(run.summary?.generate_s ?? run.summary?.timing?.generate_s)}</td>
                   <td>
                     <SourceBadge source="pytorch" kind="inference" /> 子进程计时
                   </td>
                 </tr>
                 <tr>
                   <td>注意力与激活前向提取耗时 (probe_forward_s)</td>
-                  <td className="num">{fmtSec(run.summary?.timing?.probe_forward_s)}</td>
+                  <td className="num">{fmtSec(run.summary?.probe_forward_s ?? run.summary?.timing?.probe_forward_s)}</td>
                   <td>
                     <SourceBadge source="pytorch" kind="inference" /> eager forward
                   </td>
                 </tr>
                 <tr>
                   <td>总耗时 (total_s)</td>
-                  <td className="num">{fmtSec(run.summary?.timing?.total_s)}</td>
+                  <td className="num">{fmtSec(run.summary?.total_s ?? run.summary?.timing?.total_s)}</td>
                   <td className="mini">端到端合计</td>
                 </tr>
               </tbody>

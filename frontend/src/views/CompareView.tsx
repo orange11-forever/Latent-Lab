@@ -449,10 +449,19 @@ function ProbeCompareBody({
                   (m, a) => Math.max(m, a.max_abs || 0),
                   0
                 );
-                const pLen = sr.prompt_len ?? r.summary?.prompt_len ?? "—";
-                const tLen = sr.total_len ?? r.summary?.total_len ?? "—";
+                const pLen =
+                  sr.prompt_len ??
+                  r.summary?.prompt_tokens ??
+                  r.summary?.prompt_len ??
+                  "—";
+                const tLen =
+                  sr.total_len ??
+                  r.summary?.total_tokens ??
+                  r.summary?.total_len ??
+                  "—";
                 const fwdS =
                   sr.timing?.probe_forward_s ??
+                  r.summary?.probe_forward_s ??
                   r.summary?.timing?.probe_forward_s;
                 return (
                   <tr key={r.spec.id}>
