@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { SourceBadge } from "./components/Formatters";
 import { NewQuestionModal, NewRunModal } from "./components/Modals";
-import type { ExperimentMode, Question, RunRecord, SystemStatus } from "./types";
+import type { ExperimentMode, InferenceBackend, Question, RunRecord, RunSource, SystemStatus } from "./types";
 import { CompareView } from "./views/CompareView";
 import { DashboardView } from "./views/DashboardView";
 import { InternalsView } from "./views/InternalsView";
@@ -12,7 +12,7 @@ import { RunDetailView } from "./views/RunDetailView";
 type Page =
   | "dashboard"
   | "questions"
-  | "compare-ollama"
+  | "compare-inference"
   | "compare-pytorch"
   | "compare-probe"
   | "run-detail"
@@ -27,39 +27,32 @@ export function App() {
   const [selectedQuestionId, setSelectedQuestionId] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [compareIds, setCompareIds] = useState<string[]>([]);
-  const [preferredModel, setPreferredModel] = useState<string>("qwen3:4b");
+  const [backend, setBackend] = useState<InferenceBackend>("ollama");
+  const [compareBackend, setCompareBackend] = useState<InferenceBackend>("ollama");
+  const [preferredModels, setPreferredModels] = useState<Record<InferenceBackend, string>>({
+    ollama: "qwen3:4b", openai_compatible: "",
+  });
+  const refreshing = useRef(false);
 
   const [showNewQuestion, setShowNewQuestion] = useState(false);
   const [runModalState, setRunModalState] = useState<{
     open: boolean;
-    source?: "ollama" | "pytorch" | ExperimentMode;
+    source?: RunSource | ExperimentMode;
     questionId?: string | null;
     cloneFrom?: RunRecord | null;
   }>({ open: false });
   const [startingOllama, setStartingOllama] = useState(false);
 
   const refreshAll = useCallback(async () => {
-    try {
-      const [sys, qs, rs] = await Promise.all([
-        api.getSystemStatus(),
-        api.listQuestions(),
-        api.listRuns(),
-      ]);
-      setSystem(sys);
-      setQuestions(qs);
-      setRuns(rs);
-      if (sys.ollama.models && sys.ollama.models.length > 0) {
-        setPreferredModel((prev) =>
-          sys.ollama.models!.some((m) => m.name === prev)
-            ? prev
-            : sys.ollama.models!.find((m) => m.name.includes("qwen3:4b"))?.name ||
-              sys.ollama.models!.find((m) => m.name.includes("qwen"))?.name ||
-              sys.ollama.models![0].name
-        );
-      }
-    } catch {
-      // ignore transient error
-    }
+    if (refreshing.current) return;
+    refreshing.current = true;
+    // A slow backend discovery must not delay showing experiments already saved on disk.
+    await Promise.allSettled([
+      api.getSystemStatus().then(setSystem),
+      api.listQuestions().then(setQuestions),
+      api.listRuns().then(setRuns),
+    ]);
+    refreshing.current = false;
   }, []);
 
   useEffect(() => {
@@ -98,12 +91,13 @@ export function App() {
   }
 
   function openCompare(
-    source: "ollama" | "pytorch" | ExperimentMode,
+    source: RunSource | ExperimentMode,
     runIds: string[]
   ) {
     setCompareIds(runIds);
-    if (source === "ollama") {
-      setPage("compare-ollama");
+    if (source === "ollama" || source === "openai_compatible") {
+      setCompareBackend(source);
+      setPage("compare-inference");
       return;
     }
     if (source === "pytorch-probe") {
@@ -127,7 +121,10 @@ export function App() {
     }
   }
 
-  const ollamaOk = Boolean(system?.ollama.connected);
+  const provider = system?.inference_backends[backend];
+  const models = provider?.models || [];
+  const preferredModel = models.some((m) => m.name === preferredModels[backend])
+    ? preferredModels[backend] : models[0]?.name || "";
   const pt = system?.pytorch;
   const probeRunCount = runs.filter(
     (r) => r.spec.source === "pytorch" && r.spec.kind === "inference"
@@ -144,15 +141,14 @@ export function App() {
         <span className="pill">
           <span
             className="dot"
-            style={{ background: ollamaOk ? "var(--ok)" : "var(--bad)" }}
+            style={{ background: provider?.connected ? "var(--ok)" : "var(--dim)" }}
           />
-          {ollamaOk ? (
-            <>
-              Ollama 已连接 <strong>v{system?.ollama.version}</strong>
-            </>
-          ) : (
-            <>
-              <span>Ollama 未启动</span>
+          <select aria-label="默认推理后端" value={backend} onChange={(e) => setBackend(e.target.value as InferenceBackend)}>
+            <option value="ollama">Ollama</option>
+            <option value="openai_compatible">OpenAI 兼容</option>
+          </select>
+          <span>{!provider ? "检测中" : provider.connected ? "已连接" : "未连接"}</span>
+          {backend === "ollama" && provider && !provider.connected && (
               <button
                 className="btn sm"
                 disabled={startingOllama}
@@ -160,25 +156,24 @@ export function App() {
               >
                 {startingOllama ? "启动中…" : "一键启动"}
               </button>
-            </>
           )}
         </span>
 
-        {ollamaOk && (system?.ollama.models?.length || 0) > 0 && (
+        {provider?.connected && models.length > 0 && (
           <span className="pill">
             默认模型
             <select
               style={{ padding: "1px 6px", border: 0, background: "transparent" }}
               value={preferredModel}
-              onChange={(e) => setPreferredModel(e.target.value)}
+              aria-label="默认模型"
+              onChange={(e) => setPreferredModels({ ...preferredModels, [backend]: e.target.value })}
             >
-              {system!.ollama.models!.map((m) => (
+              {models.map((m) => (
                 <option key={m.name} value={m.name}>
                   {m.name}
                 </option>
               ))}
             </select>
-            <SourceBadge source="ollama" />
           </span>
         )}
 
@@ -233,13 +228,10 @@ export function App() {
 
         <div className="sec">单变量对照</div>
         <button
-          className={`nav ${page === "compare-ollama" ? "on" : ""}`}
-          onClick={() => setPage("compare-ollama")}
+          className={`nav ${page === "compare-inference" ? "on" : ""}`}
+          onClick={() => { setCompareBackend(backend); setCompareIds([]); setPage("compare-inference"); }}
         >
           ⏱ 推理耗时对照
-          <span className="src o" style={{ marginLeft: "auto" }}>
-            O
-          </span>
         </button>
         <button
           className={`nav ${page === "compare-pytorch" ? "on" : ""}`}
@@ -283,16 +275,7 @@ export function App() {
               onClick={() => openRun(r.spec.id)}
               title={`${r.spec.id} (${r.spec.source} / ${r.spec.kind})`}
             >
-              <span
-                className={`src ${r.spec.source === "ollama" ? "o" : "p"}`}
-                style={{ padding: "0 5px", fontSize: 10 }}
-              >
-                {r.spec.source === "ollama"
-                  ? "O"
-                  : r.spec.kind === "inference"
-                  ? "P·探"
-                  : "P"}
-              </span>
+              <SourceBadge source={r.spec.source} kind={r.spec.kind} />
               <span
                 style={{
                   overflow: "hidden",
@@ -343,9 +326,11 @@ export function App() {
           />
         )}
 
-        {page === "compare-ollama" && (
+        {page === "compare-inference" && (
           <CompareView
-            mode="ollama"
+            key={compareBackend}
+            mode={compareBackend}
+            onChangeBackend={(value) => { setCompareIds([]); setCompareBackend(value); }}
             allRuns={runs}
             initialRunIds={compareIds}
             onOpenRun={openRun}
@@ -443,7 +428,7 @@ export function App() {
           system={system}
           questions={questions}
           defaultQuestionId={runModalState.questionId}
-          defaultSource={runModalState.source}
+          defaultSource={runModalState.source && runModalState.source !== "ollama" ? runModalState.source : backend}
           defaultModel={preferredModel}
           cloneFrom={runModalState.cloneFrom}
           onClose={() => setRunModalState({ open: false })}

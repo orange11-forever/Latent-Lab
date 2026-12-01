@@ -28,7 +28,7 @@ export function DashboardView({
   onNewRun: (source?: "ollama" | "pytorch" | ExperimentMode) => void;
   onNewQuestion: () => void;
 }) {
-  const latestOllama = runs.find((r) => r.spec.source === "ollama") || null;
+  const latestExternal = runs.find((r) => r.spec.source !== "pytorch" && r.spec.kind === "inference") || null;
   const latestTorchTrain =
     runs.find((r) => r.spec.source === "pytorch" && r.spec.kind !== "inference") ||
     null;
@@ -36,23 +36,23 @@ export function DashboardView({
     runs.find((r) => r.spec.source === "pytorch" && r.spec.kind === "inference") ||
     null;
 
-  const [ollamaDetail, setOllamaDetail] = useState<RunRecord | null>(null);
+  const [inferenceDetail, setInferenceDetail] = useState<RunRecord | null>(null);
   const [torchDetail, setTorchDetail] = useState<RunRecord | null>(null);
 
   useEffect(() => {
-    if (!latestOllama) {
-      setOllamaDetail(null);
+    if (!latestExternal) {
+      setInferenceDetail(null);
       return;
     }
     let alive = true;
     const load = () =>
-      api.getRun(latestOllama.spec.id).then((d) => {
-        if (alive) setOllamaDetail(d);
+      api.getRun(latestExternal.spec.id).then((d) => {
+        if (alive) setInferenceDetail(d);
       });
     load();
     if (
-      latestOllama.status.status === "running" ||
-      latestOllama.status.status === "queued"
+      latestExternal.status.status === "running" ||
+      latestExternal.status.status === "queued"
     ) {
       const iv = setInterval(load, 500);
       return () => {
@@ -63,7 +63,7 @@ export function DashboardView({
     return () => {
       alive = false;
     };
-  }, [latestOllama?.spec.id, latestOllama?.status.status]);
+  }, [latestExternal?.spec.id, latestExternal?.status.status]);
 
   useEffect(() => {
     if (!latestTorchTrain) {
@@ -99,21 +99,21 @@ export function DashboardView({
       </div>
 
       <div className="grid g-main">
-        {/* 左侧：最新 Ollama 推理 */}
+        {/* 左侧：最新外部推理 */}
         <div className="card">
           <h3>
-            <SourceBadge source="ollama" />
+            {inferenceDetail && <SourceBadge source={inferenceDetail.spec.source} />}
             <span>
               推理观察{" "}
-              {ollamaDetail ? `· ${ollamaDetail.spec.model?.name}` : ""}
+              {inferenceDetail ? `· ${inferenceDetail.spec.model?.name}` : ""}
             </span>
             <span className="r">
-              {ollamaDetail ? (
+              {inferenceDetail ? (
                 <>
-                  <StatusBadge status={ollamaDetail.status.status} />
+                  <StatusBadge status={inferenceDetail.status.status} />
                   <button
                     className="btn sm"
-                    onClick={() => onOpenRun(ollamaDetail.spec.id)}
+                    onClick={() => onOpenRun(inferenceDetail.spec.id)}
                   >
                     详情 →
                   </button>
@@ -126,13 +126,12 @@ export function DashboardView({
             </span>
           </h3>
 
-          {!ollamaDetail ? (
+          {!inferenceDetail ? (
             <div className="note info">
-              还没有 Ollama 推理记录。点击右上角「▶ 新运行」选择通义千问模型（如{" "}
-              <b>qwen3:4b</b> 或 <b>qwen3.5</b>），即可逐字观察生成与阶段耗时。
+              还没有推理记录。新建一次推理，选择服务和模型后即可观察生成过程。
             </div>
           ) : (
-            <OllamaLiveCard run={ollamaDetail} />
+            <InferenceLiveCard run={inferenceDetail} />
           )}
         </div>
 
@@ -295,6 +294,7 @@ export function DashboardView({
                 <div className="meta">
                   <span>{q.id}</span>
                   {q.sources?.includes("ollama") && <SourceBadge source="ollama" />}
+                  {q.sources?.includes("openai_compatible") && <SourceBadge source="openai_compatible" />}
                   {q.sources?.includes("pytorch") && <SourceBadge source="pytorch" />}
                   <span>{q.run_count || 0} 次运行</span>
                   {q.variable && <span>变量：{q.variable}</span>}
@@ -354,9 +354,11 @@ export function DashboardView({
   );
 }
 
-function OllamaLiveCard({ run }: { run: RunRecord }) {
+function InferenceLiveCard({ run }: { run: RunRecord }) {
   const evs = run.events || [];
-  const chunks = evs.filter((e) => e.type === "chunk");
+  const latest = run.summary?.trials?.at(-1)?.trial ?? 1;
+  const chunks = evs.filter((e) => e.type === "chunk" && (e.trial ?? 1) === latest);
+  const native = run.spec.source === "ollama";
   const respText = chunks
     .filter((c) => c.channel === "response")
     .map((c) => c.text)
@@ -373,7 +375,7 @@ function OllamaLiveCard({ run }: { run: RunRecord }) {
   return (
     <>
       <div className="gen">
-        <div className="prompt">提示词：{run.spec.input?.prompt}</div>
+        <div className="prompt">{(run.spec.config.repetitions ?? 1) > 1 && `第 ${latest} 轮 · `}提示词：{run.spec.input?.prompt}</div>
         {thinkText && (
           <div className="think">
             <b>思考片段：</b>
@@ -409,28 +411,29 @@ function OllamaLiveCard({ run }: { run: RunRecord }) {
         </div>
         <div>
           <div className="mini" style={{ marginBottom: 4 }}>
-            Ollama 接口统计（服务端报告）
+            {native ? "Ollama 计时与 token 计数" : "OpenAI 兼容服务的 token 计数"}
           </div>
           {sv ? (
             <div className="kv">
-              <span className="k">加载耗时</span>
-              <span className="v">{fmtSec(sv.load_s)}</span>
-              <span className="m">Ollama 报告</span>
+              {native && <>
+                <span className="k">加载耗时</span>
+                <span className="v">{fmtSec(sv.load_s)}</span>
+                <span className="m">服务端</span>
+              </>}
               <span className="k">输入处理</span>
               <span className="v">
-                {sv.prompt_eval_count ?? "—"} tok / {fmtSec(sv.prompt_eval_s)}
+                {sv.prompt_eval_count ?? "—"} tok {native && ` / ${fmtSec(sv.prompt_eval_s)}`}
               </span>
-              <span className="m">Ollama 报告</span>
+              <span className="m">服务端</span>
               <span className="k">输出生成</span>
               <span className="v">
-                {sv.eval_count ?? "—"} tok ·{" "}
-                {dv.eval_tok_per_s ? `${dv.eval_tok_per_s.toFixed(1)} tok/s` : fmtSec(sv.eval_s)}
+                {sv.eval_count ?? "—"} tok {native && ` · ${dv.eval_tok_per_s ? `${dv.eval_tok_per_s.toFixed(1)} tok/s` : fmtSec(sv.eval_s)}`}
               </span>
-              <span className="m">Ollama 报告</span>
+              <span className="m">服务端</span>
             </div>
           ) : (
             <div className="kv">
-              <span className="k">加载 / 输入 / 输出统计</span>
+              <span className="k">推理统计</span>
               <span className="v na">
                 {isRunning ? "生成结束后返回…" : "未返回"}
               </span>

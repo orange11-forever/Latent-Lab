@@ -1,24 +1,27 @@
-"""FastAPI 本地服务：连接存储、Ollama 推理链路、PyTorch 推理探针子进程与训练子进程。"""
+"""FastAPI 本地服务，连接实验存储、推理后端、训练与探针子进程。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import __version__
 from .compare import compare_runs
-from .ollama import DEFAULT_URL, OllamaClient, OllamaRunner, build_spec as build_ollama_spec
+from .inference import EndpointChanged, InferenceRegistry, InferenceRunner, RunOwnedElsewhere
 from .probe import (
     DEFAULT_HF_ENDPOINT,
     PRESET_HF_MODELS,
@@ -31,11 +34,13 @@ from .probe import (
     transformers_status,
     validate_local_model_dir,
 )
-from .store import TERMINAL, Store, read_json, summarize, write_json
+from .replay import compare_replay, read_replay
+from .store import TERMINAL, Store, inference_arrivals, read_json, summarize, write_json
 from .trainer import TrainingManager, build_training_spec, torch_status
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent / "web"
+LOCAL_BROWSER_ORIGIN = r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?"
 
 
 class QuestionCreate(BaseModel):
@@ -65,19 +70,29 @@ class OllamaRunRequest(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
     think: bool | None = None
     keep_alive: str | None = None
+    base_url: str | None = None
+    warmup: bool = False
+    repetitions: int = Field(default=1, ge=1, le=20, strict=True)
     question_id: str | None = None
     label: str | None = None
+
+
+class InferenceRunRequest(OllamaRunRequest):
+    backend: str
 
 
 class TrainRunRequest(BaseModel):
     dataset_id: str = "classical_cn"
     custom_text: str | None = None
     file_path: str | None = None
+    corpus_run_id: str | None = None
     n_layer: int = 4
     n_head: int = 4
     d_model: int = 128
     dropout: float = 0.1
     lr: float = 1e-3
+    lr_schedule: Literal["constant", "linear", "cosine"] = "constant"
+    batch_sampler: Literal["all_windows", "legacy_v02"] = "all_windows"
     batch_size: int = 64
     block_size: int = 128
     steps: int = 600
@@ -101,6 +116,8 @@ class ProbeRunRequest(BaseModel):
     cache_dir: str | None = None
     snapshot_run_id: str | None = None
     snapshot_tag: str | None = None
+    snapshot_step: int | None = Field(default=None, ge=0)
+    snapshot_fingerprint: str | None = None
     prompt: str
     apply_chat_template: bool = False
     max_new_tokens: int = 16
@@ -126,40 +143,52 @@ class CompareRequest(BaseModel):
     run_ids: list[str]
 
 
-class OllamaUrlRequest(BaseModel):
+class BackendUrlRequest(BaseModel):
     url: str
 
 
 def create_app(data_dir: Path | None = None) -> FastAPI:
     root_data = Path(data_dir or os.environ.get("LATENTLAB_DATA") or (PROJECT_ROOT / "data"))
     store = Store(root_data)
-    ollama_client = OllamaClient(os.environ.get("OLLAMA_HOST_URL", DEFAULT_URL))
-    ollama_runner = OllamaRunner(ollama_client)
     train_mgr = TrainingManager(PROJECT_ROOT)
     probe_mgr = ProbeManager(PROJECT_ROOT)
 
     settings_path = store.root / "settings.json"
+    settings_lock = threading.Lock()
 
     def _load_settings() -> dict[str, Any]:
         saved = read_json(settings_path, {}) or {}
         default_ep = os.environ.get("HF_ENDPOINT") or DEFAULT_HF_ENDPOINT
         hf_ep = (saved.get("hf_endpoint") or default_ep).strip().rstrip("/") or DEFAULT_HF_ENDPOINT
         cache_dir = (saved.get("cache_dir") or "").strip() or None
-        return {"hf_endpoint": hf_ep, "cache_dir": cache_dir}
+        return {**saved, "hf_endpoint": hf_ep, "cache_dir": cache_dir}
 
-    def _save_settings(data: dict[str, Any]) -> None:
-        write_json(settings_path, data)
+    saved_urls = _load_settings().get("backend_urls", {})
+    backends = InferenceRegistry(ollama_url=saved_urls.get("ollama"), openai_url=saved_urls.get("openai_compatible"))
+    inference_runner = InferenceRunner(backends)
 
-    app = FastAPI(title="Latent Lab API", version="0.2.0")
+    app = FastAPI(title="Latent Lab API", version=__version__)
+    authenticated = bool(os.environ.get("LATENTLAB_OPENAI_API_KEY"))
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=[] if authenticated else ["*"],
+        allow_origin_regex=LOCAL_BROWSER_ORIGIN if authenticated else None,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    if authenticated:
+        @app.middleware("http")
+        async def check_browser_origin(request: Request, call_next):
+            origin = request.headers.get("origin")
+            if request.url.path.startswith("/api/") and origin and not re.fullmatch(LOCAL_BROWSER_ORIGIN, origin):
+                return JSONResponse({"detail": "请从本机工作台访问已配置凭据的推理服务"}, status_code=403)
+            return await call_next(request)
+
     app.state.store = store
-    app.state.ollama_client = ollama_client
-    app.state.ollama_runner = ollama_runner
+    app.state.inference_backends = backends
+    app.state.inference_runner = inference_runner
+    app.state.ollama_client = backends.get("ollama")
+    app.state.ollama_runner = inference_runner
     app.state.train_mgr = train_mgr
     app.state.probe_mgr = probe_mgr
 
@@ -167,20 +196,43 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/system/status")
     def api_system_status() -> dict[str, Any]:
         tf_st = transformers_status()
+        statuses = backends.statuses()
         return {
-            "ollama": ollama_client.status(),
+            "ollama": statuses["ollama"],
+            "inference_backends": statuses,
             "pytorch": {**torch_status(), "transformers": tf_st},
             "transformers": tf_st,
             "data_dir": str(store.root),
         }
 
+    @app.get("/api/inference/backends")
+    def api_backends() -> dict[str, Any]:
+        return backends.statuses()
+
+    @app.post("/api/inference/backends/{backend}/url")
+    def api_set_backend_url(backend: str, body: BackendUrlRequest) -> dict[str, Any]:
+        try:
+            with settings_lock:
+                status = backends.set_url(backend, body.url)
+                current = _load_settings()
+                urls = current.setdefault("backend_urls", {})
+                urls[backend] = backends.get(backend).base_url
+                write_json(settings_path, current)
+                if backend == "ollama":
+                    app.state.ollama_client = backends.get(backend)
+            return status
+        except KeyError as e:
+            raise HTTPException(404, "未知推理后端") from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+
     @app.post("/api/system/ollama-url")
-    def api_set_ollama_url(body: OllamaUrlRequest) -> dict[str, Any]:
-        ollama_client.base_url = body.url.rstrip("/")
-        return ollama_client.status()
+    def api_set_ollama_url(body: BackendUrlRequest) -> dict[str, Any]:
+        return api_set_backend_url("ollama", body)
 
     @app.post("/api/system/start-ollama")
     def api_start_ollama() -> dict[str, Any]:
+        ollama_client = backends.get("ollama")
         cur = ollama_client.status()
         if cur.get("connected"):
             return cur
@@ -219,11 +271,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/probe/config")
     def api_set_probe_config(body: ProbeConfigUpdate) -> dict[str, Any]:
-        cur = _load_settings()
-        cur["hf_endpoint"] = body.hf_endpoint.strip().rstrip("/") or DEFAULT_HF_ENDPOINT
-        if "cache_dir" in body.model_fields_set:
-            cur["cache_dir"] = (body.cache_dir or "").strip() or None
-        _save_settings(cur)
+        with settings_lock:
+            cur = _load_settings()
+            cur["hf_endpoint"] = body.hf_endpoint.strip().rstrip("/") or DEFAULT_HF_ENDPOINT
+            if "cache_dir" in body.model_fields_set:
+                cur["cache_dir"] = (body.cache_dir or "").strip() or None
+            write_json(settings_path, cur)
         return {
             "hf_endpoint": cur["hf_endpoint"],
             "cache_dir": cur["cache_dir"],
@@ -300,12 +353,18 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         try:
             new_events, next_offset = store.read_events(rid, offset)
             st = store.status(rid)
+            if st.get("status") in TERMINAL:
+                # The writer may finish between the initial read and the status check.
+                final_events, next_offset = store.read_events(rid, next_offset)
+                new_events.extend(final_events)
             out: dict[str, Any] = {
                 "events": new_events,
                 "next_offset": next_offset,
                 "status": st,
             }
-            if st.get("status") in TERMINAL:
+            if st.get("status") in TERMINAL or any(
+                e.get("trial") is not None and e.get("type") in {"final", "error"} for e in new_events
+            ):
                 spec = store.get_run(rid, with_summary=False)["spec"]
                 out["summary"] = summarize(spec, store.all_events(rid))
             return out
@@ -351,19 +410,22 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         except KeyError as e:
             raise HTTPException(404, f"找不到运行 {rid}") from e
 
-    @app.post("/api/runs/ollama")
-    def api_start_ollama_run(body: OllamaRunRequest) -> dict[str, Any]:
+    def start_external_run(backend: str, body: OllamaRunRequest) -> dict[str, Any]:
         if not body.prompt.strip():
             raise HTTPException(400, "提示词不能为空")
         try:
-            spec_body = build_ollama_spec(ollama_client, body.model_dump())
-        except Exception as e:  # noqa: BLE001
+            spec_body = backends.build_spec(backend, body.model_dump())
+        except KeyError as e:
+            raise HTTPException(404, "未知推理后端") from e
+        except EndpointChanged as e:
+            raise HTTPException(409, str(e)) from e
+        except (ValueError, RuntimeError) as e:
             raise HTTPException(400, str(e)) from e
 
         label = body.label or f"{body.model} · {len(body.prompt)} 字"
         meta = {"question_id": body.question_id or None, "label": label, "note": ""}
         spec = store.create_run(spec_body, meta)
-        ollama_runner.start(store.run_dir(spec["id"]), spec)
+        inference_runner.start(store.run_dir(spec["id"]), spec)
         if body.question_id:
             try:
                 store.update_question(body.question_id, {})
@@ -371,11 +433,31 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 pass
         return store.get_run(spec["id"])
 
+    @app.post("/api/runs/inference")
+    def api_start_inference_run(body: InferenceRunRequest) -> dict[str, Any]:
+        return start_external_run(body.backend, body)
+
+    @app.post("/api/runs/ollama")
+    def api_start_ollama_run(body: OllamaRunRequest) -> dict[str, Any]:
+        return start_external_run("ollama", body)
+
     @app.post("/api/runs/pytorch-train")
     def api_start_train_run(body: TrainRunRequest) -> dict[str, Any]:
         req = {k: v for k, v in body.model_dump().items() if v is not None}
         try:
+            source_input = None
+            if body.corpus_run_id and body.dataset_id == "custom" and not body.custom_text:
+                source_dir = store.run_dir(body.corpus_run_id)
+                source_spec = read_json(source_dir / "spec.json") or {}
+                source_input = source_spec.get("input", {})
+                if source_spec.get("kind") != "training" or source_input.get("dataset_id") != "custom":
+                    raise ValueError("来源运行没有自定义训练语料")
+                req["file_path"] = str(source_dir / "corpus.txt")
             spec_body, custom_text = build_training_spec(req)
+            if source_input:
+                if spec_body["input"]["sha256"] != source_input.get("sha256"):
+                    raise ValueError("来源语料与冻结的 SHA-256 不一致")
+                spec_body["input"]["name"] = source_input["name"]
         except Exception as e:  # noqa: BLE001
             raise HTTPException(400, str(e)) from e
 
@@ -422,13 +504,34 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             run = store.get_run(rid, with_summary=False)
         except KeyError as e:
             raise HTTPException(404, f"找不到运行 {rid}") from e
-        if run["spec"]["source"] == "ollama":
-            ollama_runner.cancel(rid)
+        if run["spec"]["source"] != "pytorch":
+            try:
+                inference_runner.cancel(rid, store.run_dir(rid))
+            except RunOwnedElsewhere as e:
+                raise HTTPException(409, str(e)) from e
         elif run["spec"].get("kind") == "inference":
             probe_mgr.cancel(rid, store.run_dir(rid))
         else:
             train_mgr.cancel(rid, store.run_dir(rid))
         return store.get_run(rid)
+
+    @app.get("/api/runs/{rid}/replay")
+    def api_replay(rid: str) -> dict[str, Any]:
+        try:
+            return read_replay(store.run_dir(rid))
+        except (KeyError, FileNotFoundError) as e:
+            raise HTTPException(404, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.get("/api/runs/{rid}/replay/compare")
+    def api_replay_frame(rid: str, before: str, after: str, layer: int = 0, head: int = 0) -> dict[str, Any]:
+        try:
+            return compare_replay(store.run_dir(rid), before, after, layer=layer, head=head)
+        except (KeyError, FileNotFoundError) as e:
+            raise HTTPException(404, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
 
     @app.get("/api/runs/{rid}/probe/overview")
     def api_probe_overview(rid: str) -> dict[str, Any]:
@@ -460,8 +563,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/runs/compare")
     def api_compare(body: CompareRequest) -> dict[str, Any]:
-        if len(body.run_ids) < 2:
-            raise HTTPException(400, "请至少选择两次运行进行对照")
+        if len(body.run_ids) < 2 or len(set(body.run_ids)) != len(body.run_ids):
+            raise HTTPException(400, "请至少选择两次独立运行，运行编号不能重复")
         runs: list[dict[str, Any]] = []
         series_by_run: dict[str, dict[str, Any]] = {}
         for rid in body.run_ids:
@@ -492,7 +595,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 elif r["spec"]["source"] == "pytorch":
                     series_by_run[rid] = {
                         "steps": [
-                            {"step": e["step"], "t": e["t"], "loss": e.get("loss"), "grad_norm": e.get("grad_norm"), "layers": e.get("layers")}
+                            {"step": e["step"], "t": e["t"], "loss": e.get("loss"), "lr": e.get("lr"),
+                             "grad_norm": e.get("grad_norm"), "layers": e.get("layers")}
                             for e in evs if e.get("type") == "step"
                         ],
                         "vals": [e for e in evs if e.get("type") == "val"],
@@ -500,11 +604,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                         "snapshots": [e for e in evs if e.get("type") == "snapshot"],
                     }
                 else:
-                    chunks = [e for e in evs if e.get("type") == "chunk"]
+                    trials = r["summary"]["trials"]
+                    latest = trials[-1]["trial"] if trials else None
+                    chunks = [e for e in evs if e.get("type") == "chunk" and e.get("trial", 1) == latest]
                     series_by_run[rid] = {
+                        "trial": latest,
                         "text": "".join(c["text"] for c in chunks if c.get("channel") == "response"),
                         "thinking": "".join(c["text"] for c in chunks if c.get("channel") == "thinking"),
-                        "chunk_times": [round(c["t"], 4) for c in chunks],
+                        "chunk_times": [round(c["t"], 4) for c in inference_arrivals(chunks)],
                     }
             except KeyError as e:
                 raise HTTPException(404, f"找不到运行 {rid}") from e
@@ -528,4 +635,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     return app
 
 
-app = create_app()
+_default_app: FastAPI | None = None
+
+
+def __getattr__(name: str) -> Any:
+    global _default_app
+    if name == "app":
+        if _default_app is None:
+            _default_app = create_app()
+        return _default_app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

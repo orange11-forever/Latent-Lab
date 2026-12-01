@@ -15,9 +15,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
+import statistics
 import threading
 import time
 from datetime import datetime
@@ -44,6 +46,25 @@ def read_json(path: Path, default: Any = None) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError):
         return default
+
+
+def read_event_file(path: Path, offset: int = 0) -> tuple[list[dict], int]:
+    with path.open("rb") as journal:
+        journal.seek(offset)
+        data = journal.read()
+    end = data.rfind(b"\n")
+    if end < 0:
+        return [], offset
+    events = []
+    for line in data[:end + 1].splitlines():
+        try:
+            # Legacy nonfinite metrics are exposed as null. A crash can also split a UTF-8 character.
+            event = json.loads(line, parse_constant=lambda _: None)
+            if isinstance(event, dict):
+                events.append(event)
+        except (ValueError, UnicodeError):
+            continue
+    return events, offset + end + 1
 
 
 class RunWriter:
@@ -231,21 +252,7 @@ class Store:
         return st
 
     def read_events(self, rid: str, offset: int = 0) -> tuple[list[dict], int]:
-        path = self.run_dir(rid) / "events.jsonl"
-        events: list[dict] = []
-        with open(path, "rb") as f:
-            f.seek(offset)
-            data = f.read()
-        # 只消费完整的行，半行留到下一次
-        end = data.rfind(b"\n")
-        if end < 0:
-            return [], offset
-        for line in data[: end + 1].splitlines():
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-        return events, offset + end + 1
+        return read_event_file(self.run_dir(rid) / "events.jsonl", offset)
 
     def all_events(self, rid: str) -> list[dict]:
         return self.read_events(rid, 0)[0]
@@ -277,8 +284,8 @@ class Store:
 
 # ---------- summaries ----------
 def summarize(spec: dict, events: list[dict]) -> dict:
-    if spec["source"] == "ollama":
-        return summarize_ollama(events)
+    if spec["source"] == "ollama" or (spec.get("kind") == "inference" and spec["source"] != "pytorch"):
+        return summarize_inference(spec["source"], events)
     if spec.get("kind") == "inference":
         return summarize_probe(events)
     return summarize_training(events)
@@ -309,48 +316,122 @@ def summarize_probe(events: list[dict]) -> dict:
     }
 
 
-def summarize_ollama(events: list[dict]) -> dict:
+def _finite_metric(value: Any) -> int | float | None:
+    if type(value) is int and 0 <= value < 2**63:
+        return value
+    if type(value) is float and value >= 0 and math.isfinite(value):
+        return value
+    return None
+
+
+def inference_arrivals(chunks: list[dict]) -> list[dict]:
+    """每个上游消息只保留第一个有内容的通道，旧日志按原来的 chunk 逐条读取。"""
+    seen = set()
+    arrivals = []
+    for chunk in chunks:
+        if type(chunk.get("arrival_id")) is int:
+            key = (chunk.get("trial", 1), chunk["arrival_id"])
+            if key in seen:
+                continue
+            seen.add(key)
+        arrivals.append(chunk)
+    return arrivals
+
+
+def _trial_summary(source: str, events: list[dict]) -> dict:
     chunks = [e for e in events if e.get("type") == "chunk"]
     final = next((e for e in reversed(events) if e.get("type") == "final"), None)
+    err = next((e for e in reversed(events) if e.get("type") == "error"), None)
+    end = final or err or (chunks[-1] if chunks else {})
+    name = "Ollama" if source == "ollama" else "外部推理接口"
     s: dict[str, Any] = {
         "client": {
-            "ttft_s": chunks[0]["t"] if chunks else None,
-            "chunks": len(chunks),
+            "ttft_s": _finite_metric(chunks[0].get("t")) if chunks else None,
+            "chunks": len(inference_arrivals(chunks)),
             "response_chunks": sum(1 for c in chunks if c.get("channel") == "response"),
             "thinking_chunks": sum(1 for c in chunks if c.get("channel") == "thinking"),
-            "wall_s": final["t"] if final else (chunks[-1]["t"] if chunks else None),
+            "wall_s": None if end.get("interrupted") else _finite_metric(end.get("t")),
         },
         "server": None,
-        "derived": {},
-        "unavailable": {},
+        "derived": {"eval_tok_per_s": None, "prompt_tok_per_s": None, "other_s": None},
+        "unavailable": {"internals": f"{name}未提供注意力、激活等模型内部数据"},
     }
     if final:
-        st = final.get("stats", {})
-        ns = lambda k: (st[k] / 1e9) if isinstance(st.get(k), (int, float)) else None  # noqa: E731
+        st = final.get("stats") or {}
+
+        def seconds(key: str) -> float | None:
+            ns = _finite_metric(st.get(key))
+            return ns / 1e9 if ns is not None else None
+
         s["server"] = {
-            "total_s": ns("total_duration"),
-            "load_s": ns("load_duration"),
-            "prompt_eval_count": st.get("prompt_eval_count"),
-            "prompt_eval_s": ns("prompt_eval_duration"),
-            "eval_count": st.get("eval_count"),
-            "eval_s": ns("eval_duration"),
+            "total_s": seconds("total_duration"),
+            "load_s": seconds("load_duration"),
+            "prompt_eval_count": _finite_metric(st.get("prompt_eval_count")),
+            "prompt_eval_s": seconds("prompt_eval_duration"),
+            "eval_count": _finite_metric(st.get("eval_count")),
+            "eval_s": seconds("eval_duration"),
             "done_reason": st.get("done_reason"),
         }
         sv = s["server"]
-        if sv["prompt_eval_count"] and sv["prompt_eval_s"]:
+        if sv["prompt_eval_count"] is not None and sv["prompt_eval_s"]:
             s["derived"]["prompt_tok_per_s"] = sv["prompt_eval_count"] / sv["prompt_eval_s"]
-        elif sv["prompt_eval_count"] is None:
-            s["unavailable"]["prompt_eval"] = "Ollama 没有返回输入处理统计（可能命中了提示词缓存）"
-        if sv["eval_count"] and sv["eval_s"]:
+        if sv["prompt_eval_count"] is None:
+            s["unavailable"]["prompt_eval"] = f"{name}未返回输入 token 数"
+        if sv["eval_count"] is not None and sv["eval_s"]:
             s["derived"]["eval_tok_per_s"] = sv["eval_count"] / sv["eval_s"]
-        if sv["total_s"] is not None:
-            known = sum(v or 0 for v in (sv["load_s"], sv["prompt_eval_s"], sv["eval_s"]))
-            s["derived"]["other_s"] = max(0.0, sv["total_s"] - known)
-    s["unavailable"]["internals"] = "Ollama 接口不提供注意力、激活等模型内部数据"
-    err = next((e for e in reversed(events) if e.get("type") == "error"), None)
+        phases = (sv["load_s"], sv["prompt_eval_s"], sv["eval_s"])
+        if sv["total_s"] is not None and None not in phases:
+            s["derived"]["other_s"] = max(0.0, sv["total_s"] - sum(phases))
     if err:
         s["error"] = err.get("message")
     return s
+
+
+def _distribution(values: list[float]) -> dict:
+    return {
+        "n": len(values),
+        "mean": statistics.fmean(values) if values else None,
+        "median": statistics.median(values) if values else None,
+        "stddev": statistics.pstdev(values) if values else None,
+        "min": min(values, default=None),
+        "max": max(values, default=None),
+    }
+
+
+def summarize_inference(source: str, events: list[dict]) -> dict:
+    """旧日志没有 trial，按第一轮读取。预热或轮次之间的事件单独保留。"""
+    grouped: dict[int, list[dict]] = {}
+    last_error = None
+    for event in events:
+        kind = event.get("type")
+        if kind == "error":
+            last_error = event.get("message")
+        if kind in {"start", "chunk", "final", "error"} and not event.get("phase"):
+            grouped.setdefault(event.get("trial", 1), []).append(event)
+
+    trials = []
+    latest = _trial_summary(source, [])
+    for trial, batch in grouped.items():
+        latest = _trial_summary(source, batch)
+        error = next((e for e in reversed(batch) if e.get("type") == "error"), None)
+        status = "done" if latest["server"] is not None else "running"
+        if error:
+            status = "cancelled" if error.get("status") == "cancelled" or error.get("message") == "用户取消" else "failed"
+        trials.append({"trial": trial, "status": status, **latest})
+
+    complete = [trial for trial in trials if trial["status"] == "done"]
+    aggregate = {}
+    for section, key in (("client", "ttft_s"), ("client", "wall_s"), ("derived", "eval_tok_per_s")):
+        values = [trial[section][key] for trial in complete if trial[section][key] is not None]
+        aggregate[key] = _distribution(values)
+    summary = {**latest, "trials": trials, "aggregate": aggregate}
+    if last_error:
+        summary["error"] = last_error
+    return summary
+
+
+def summarize_ollama(events: list[dict]) -> dict:
+    return summarize_inference("ollama", events)
 
 
 def summarize_training(events: list[dict]) -> dict:
@@ -360,6 +441,7 @@ def summarize_training(events: list[dict]) -> dict:
     start = next((e for e in events if e.get("type") == "start"), None)
     finite = [e["loss"] for e in steps if isinstance(e.get("loss"), (int, float))]
     grads = [e["grad_norm"] for e in steps if isinstance(e.get("grad_norm"), (int, float))]
+    val_losses = [e["val_loss"] for e in vals if isinstance(e.get("val_loss"), (int, float))]
     err = next((e for e in reversed(events) if e.get("type") == "error"), None)
     return {
         "total_steps": start.get("total_steps") if start else None,
@@ -369,7 +451,7 @@ def summarize_training(events: list[dict]) -> dict:
         "min_loss": min(finite) if finite else None,
         "max_grad_norm": max(grads) if grads else None,
         "last_val_loss": vals[-1]["val_loss"] if vals else None,
-        "min_val_loss": min(v["val_loss"] for v in vals) if vals else None,
+        "min_val_loss": min(val_losses, default=None),
         "snapshots": len(snaps),
         "error": err.get("message") if err else None,
     }

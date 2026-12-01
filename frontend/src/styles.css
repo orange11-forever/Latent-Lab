@@ -157,6 +157,7 @@ body {
 .side button.nav:hover {
   color: var(--text);
 }
+.side .nav .src { flex-shrink: 0; white-space: nowrap; }
 .side .sec {
   font-size: 11px;
   color: var(--dim);
@@ -232,6 +233,10 @@ h1 {
 .src.p {
   background: rgba(255, 159, 67, 0.15);
   color: var(--torch);
+}
+.src.compat {
+  background: rgba(54, 197, 160, 0.15);
+  color: #69d4b6;
 }
 
 .tag {
@@ -655,3 +660,15 @@ textarea:focus {
   border-radius: 3px;
   background: linear-gradient(90deg, rgba(255, 159, 67, 0.55), var(--torch));
 }
+
+.replay { margin-top: 14px; }
+.replay h4 { font-size: 12px; font-weight: 600; }
+.replay h4 small { color: var(--muted); margin-left: 6px; }
+.replay-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.replay-controls label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.replay-input { margin: 12px 0; display: flex; align-items: baseline; gap: 8px; }
+.replay-input b, .replay-maps figcaption { color: var(--muted); font-size: 12px; }
+.replay-input code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.replay-maps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 12px; margin-top: 10px; }
+.replay-maps figure { min-width: 0; background: var(--panel3); border-radius: 6px; padding: 8px; }
+.replay details, .replay .mini { margin-top: 8px; }

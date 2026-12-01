@@ -1,7 +1,7 @@
 """对照分析与数据出处防混校验。
 
 规则：
-1. 不同来源（Ollama vs PyTorch）或不同任务类型（推理 vs 训练）绝不叠加在同一张曲线图上。
+1. 叠图要求后端和任务一致，并核对外部服务地址。
 2. 自动提取两次或多次运行的配置差异：
    - 仅 1 处业务变量不同 → 单变量对照（✓）
    - 0 处不同 → 重复实验
@@ -14,27 +14,35 @@ from __future__ import annotations
 from typing import Any
 
 
-OLLAMA_FIELDS: list[tuple[str, str, Any]] = [
+EXTERNAL_FIELDS: list[tuple[str, str, Any]] = [
     ("model.name", "模型名称", lambda s: (s.get("model") or {}).get("name")),
-    ("model.digest", "模型摘要 (digest)", lambda s: ((s.get("model") or {}).get("digest") or "")[:12] or "未知"),
     ("input.prompt", "提示词", lambda s: _short_prompt((s.get("input") or {}).get("prompt", ""))),
     ("input.system", "系统提示词", lambda s: (s.get("input") or {}).get("system") or "（无）"),
-    ("config.think", "思考模式 (think)", lambda s: (s.get("config") or {}).get("think")),
-    ("config.temperature", "温度 (temperature)", lambda s: ((s.get("config") or {}).get("options") or {}).get("temperature", "默认")),
-    ("config.top_p", "top_p", lambda s: ((s.get("config") or {}).get("options") or {}).get("top_p", "默认")),
-    ("config.num_ctx", "上下文窗口 (num_ctx)", lambda s: ((s.get("config") or {}).get("options") or {}).get("num_ctx", "默认")),
-    ("config.num_predict", "最大输出 (num_predict)", lambda s: ((s.get("config") or {}).get("options") or {}).get("num_predict", "默认")),
-    ("config.seed", "随机种子 (seed)", lambda s: ((s.get("config") or {}).get("options") or {}).get("seed", "未固定")),
+    ("config.warmup", "自动预热", lambda s: (s.get("config") or {}).get("warmup", False)),
+    ("config.repetitions", "测量轮数", lambda s: (s.get("config") or {}).get("repetitions", 1)),
 ]
 
+OLLAMA_FIELDS = [
+    ("model.digest", "模型摘要 (digest)", lambda s: (s.get("model") or {}).get("digest") or "未知"),
+    ("config.think", "思考模式 (think)", lambda s: (s.get("config") or {}).get("think")),
+    ("config.keep_alive", "模型驻留时间 (keep_alive)", lambda s: (s.get("config") or {}).get("keep_alive")),
+]
+
+OPTION_LABELS = {
+    "temperature": "温度 (temperature)", "seed": "随机种子 (seed)", "num_ctx": "上下文窗口 (num_ctx)",
+    "num_predict": "最大输出 (num_predict)", "max_tokens": "最大输出 (max_tokens)",
+}
+
 PYTORCH_TRAIN_FIELDS: list[tuple[str, str, Any]] = [
-    ("model.arch", "模型结构", lambda s: (s.get("model") or {}).get("name")),
+    ("model.arch", "模型结构", lambda s: (s.get("model") or {}).get("arch")),
     ("model.n_layer", "层数 (n_layer)", lambda s: (s.get("model") or {}).get("n_layer")),
     ("model.n_head", "注意力头数 (n_head)", lambda s: (s.get("model") or {}).get("n_head")),
     ("model.d_model", "隐藏维度 (d_model)", lambda s: (s.get("model") or {}).get("d_model")),
     ("model.dropout", "Dropout", lambda s: (s.get("model") or {}).get("dropout")),
     ("input.dataset", "训练语料", lambda s: f"{(s.get('input') or {}).get('name')} ({((s.get('input') or {}).get('sha256') or '')[:8]})"),
     ("config.lr", "学习率 (lr)", lambda s: (s.get("config") or {}).get("lr")),
+    ("config.lr_schedule", "学习率调度", lambda s: (s.get("config") or {}).get("lr_schedule", "constant")),
+    ("config.batch_sampler", "训练窗口采样", lambda s: (s.get("config") or {}).get("batch_sampler", "legacy_v02")),
     ("config.batch_size", "批大小 (batch_size)", lambda s: (s.get("config") or {}).get("batch_size")),
     ("config.block_size", "序列长度 (block_size)", lambda s: (s.get("config") or {}).get("block_size")),
     ("config.steps", "训练总步数 (steps)", lambda s: (s.get("config") or {}).get("steps")),
@@ -78,13 +86,19 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
     sources = {r["spec"]["source"] for r in runs}
     kinds = {r["spec"]["kind"] for r in runs}
     same_source = len(sources) == 1 and len(kinds) == 1
-
-    if not same_source:
+    endpoints = {}
+    for run in runs:
+        spec = run["spec"]
+        if spec["source"] != "pytorch":
+            env = spec.get("environment") or {}
+            endpoints[spec["id"]] = env.get("base_url") or env.get("ollama_url")
+    different_endpoints = len({url for url in endpoints.values() if url}) > 1
+    if not same_source or different_endpoints:
         return {
             "same_source": False,
             "can_overlay": False,
             "control_status": "cross_source",
-            "control_message": "所选运行来自不同数据链路或任务类型（Ollama 与 PyTorch 数据绝不合并叠加，仅可并排独立查看）。",
+            "control_message": "所选运行来自不同后端、服务地址或任务类型，请分别查看各自的实测记录。",
             "rows": [],
             "changed_keys": [],
             "env_warnings": [],
@@ -92,8 +106,12 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
 
     source = next(iter(sources))
     kind = next(iter(kinds))
-    if source == "ollama":
-        fields = OLLAMA_FIELDS
+    if source != "pytorch":
+        fields = EXTERNAL_FIELDS + (OLLAMA_FIELDS if source == "ollama" else [])
+        options = {key for run in runs for key in (run["spec"]["config"].get("options") or {})}
+        for option in sorted(options):
+            fields.append((f"config.{option}", OPTION_LABELS.get(option, option),
+                           lambda s, k=option: ((s.get("config") or {}).get("options") or {}).get(k, "默认")))
     elif kind == "inference":
         fields = PYTORCH_PROBE_FIELDS
     else:
@@ -108,13 +126,17 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
         if key == "input.prompt":
             raw_vals = {_raw_prompt(r["spec"]) for r in runs}
             diff = len(raw_vals) > 1
+        elif key == "input.dataset":
+            inputs = [r["spec"].get("input") or {} for r in runs]
+            diff = len({inp.get("sha256") or inp.get("dataset_id") or inp.get("name") for inp in inputs}) > 1
         elif key in {"model.digest", "model.fingerprint"}:
             # 如果模型名称本身已经不同，不把 digest / fingerprint 重复算作第二个改动变量
             raw_vals = {v for v in vals.values()}
             model_names = {(r["spec"].get("model") or {}).get("name") for r in runs}
             diff = len(raw_vals) > 1 and len(model_names) == 1
         else:
-            diff = len({json_key(v) for v in vals.values()}) > 1
+            first = next(iter(vals.values()))
+            diff = any(value != first for value in vals.values())
 
         rows.append({"key": key, "label": label, "values": vals, "changed": diff})
         if diff:
@@ -122,6 +144,11 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
             changed_labels.append(label)
 
     env_warnings: list[str] = []
+    if endpoints:
+        rows.append({"key": "env.base_url", "label": "服务地址", "values": endpoints,
+                     "changed": len(set(endpoints.values())) > 1, "is_env": True})
+        if not all(endpoints.values()):
+            env_warnings.append("有运行缺少服务地址记录，无法核实是否使用同一服务实例。")
     if source == "ollama":
         loaded_flags = {
             r["spec"]["id"]: (r["spec"].get("environment") or {}).get("model_loaded_before_run")
@@ -129,14 +156,14 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
         }
         rows.append({
             "key": "env.loaded",
-            "label": "运行前模型已加载",
-            "values": {k: ("是（热启动）" if v else "否（冷启动）") for k, v in loaded_flags.items()},
+            "label": "实验开始前模型已加载",
+            "values": {k: ("未知" if v is None else "是" if v else "否") for k, v in loaded_flags.items()},
             "changed": len(set(loaded_flags.values())) > 1,
             "is_env": True,
         })
         if len(set(loaded_flags.values())) > 1:
-            env_warnings.append("其中包含冷启动与热启动的混合对照：模型首次加载耗时会影响总时长，请重点比较输入处理与生成输出两段。")
-    else:
+            env_warnings.append("实验开始前的模型驻留状态有差异。对照首轮耗时时，请结合自动预热设置和实际加载耗时。")
+    elif source == "pytorch":
         devs = {r["spec"]["id"]: (r["spec"].get("environment") or {}).get("device", "未知") for r in runs}
         rows.append({
             "key": "env.device",
@@ -173,7 +200,3 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
         "rows": rows,
         "env_warnings": env_warnings,
     }
-
-
-def json_key(v: Any) -> str:
-    return repr(v)

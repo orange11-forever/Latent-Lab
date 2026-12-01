@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { EChart } from "../components/EChart";
+import { InferenceRunDetails } from "../components/InferenceRunDetails";
+import { TrainingReplay } from "../components/TrainingReplay";
 import {
   fmtNum,
   fmtSec,
   ProvenanceBar,
+  snapshotMeasurements,
   SourceBadge,
   StatusBadge,
 } from "../components/Formatters";
@@ -29,75 +32,79 @@ export function RunDetailView({
   const [run, setRun] = useState<RunRecord | null>(null);
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [selectedSnapIdx, setSelectedSnapIdx] = useState<number>(0);
+  const [loadError, setLoadError] = useState("");
+  const [cancelError, setCancelError] = useState<{ id: string; message: string } | null>(null);
+  const [reload, setReload] = useState(0);
 
   useEffect(() => {
     let alive = true;
     let offset = 0;
-    let timer: ReturnType<typeof setInterval> | null = null;
+    let timer: ReturnType<typeof setTimeout>;
+    setRun(null);
+    setEvents([]);
+    setSelectedSnapIdx(0);
+    setLoadError("");
+    setCancelError(null);
 
-    api.getRun(runId).then((r) => {
-      if (!alive) return;
-      setRun(r);
-      setEvents(r.events || []);
-      offset = r.next_offset || 0;
-
-      if (r.status.status === "running" || r.status.status === "queued") {
-        timer = setInterval(async () => {
-          try {
-            const p = await api.pollEvents(runId, offset);
-            if (!alive) return;
-            offset = p.next_offset;
-            if (p.events.length > 0) {
-              setEvents((prev) => [...prev, ...p.events]);
-            }
-            setRun((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    status: p.status,
-                    summary: p.summary || prev.summary,
-                  }
-                : prev
-            );
-            if (
-              p.status.status !== "running" &&
-              p.status.status !== "queued" &&
-              timer
-            ) {
-              clearInterval(timer);
-              timer = null;
-              const finalRun = await api.getRun(runId);
-              if (alive) {
-                setRun(finalRun);
-                setEvents(finalRun.events || []);
-              }
-              onRefreshGlobal();
-            }
-          } catch {
-            // ignore transient polling error
-          }
-        }, 400);
+    async function poll() {
+      try {
+        const update = await api.pollEvents(runId, offset);
+        if (!alive) return;
+        offset = update.next_offset;
+        if (update.events.length) setEvents((prev) => [...prev, ...update.events]);
+        setRun((prev) => prev && ({
+          ...prev, status: update.status, summary: update.summary ?? prev.summary,
+        }));
+        if (!["queued", "running", "stalled"].includes(update.status.status)) {
+          const finalRun = await api.getRun(runId);
+          if (!alive) return;
+          setRun(finalRun);
+          setEvents(finalRun.events ?? []);
+          onRefreshGlobal();
+          return;
+        }
+      } catch {
+        // Resume from the last received offset after a transient connection failure.
       }
+      if (alive) timer = setTimeout(poll, 400);
+    }
+
+    api.getRun(runId).then((record) => {
+      if (!alive) return;
+      setRun(record);
+      setEvents(record.events ?? []);
+      offset = record.next_offset ?? 0;
+      if (["queued", "running", "stalled"].includes(record.status.status)) timer = setTimeout(poll, 400);
+    }).catch((error: Error) => {
+      if (alive) setLoadError(error.message);
     });
 
     return () => {
       alive = false;
-      if (timer) clearInterval(timer);
+      clearTimeout(timer);
     };
-  }, [runId]);
+  }, [runId, reload]);
 
-  if (!run) {
+  if (loadError) return <div className="note bad">{loadError}{" "}
+    <button className="btn sm" onClick={() => setReload((value) => value + 1)}>重试</button></div>;
+  if (!run || run.spec.id !== runId) {
     return <div className="card">加载运行记录 {runId}…</div>;
   }
 
   const isRunning =
-    run.status.status === "running" || run.status.status === "queued";
+    ["running", "queued", "stalled"].includes(run.status.status);
 
   async function handleCancel() {
     if (!run) return;
-    const updated = await api.cancelRun(run.spec.id);
-    setRun((prev) => (prev ? { ...prev, status: updated.status } : prev));
-    onRefreshGlobal();
+    const id = run.spec.id;
+    setCancelError(null);
+    try {
+      const updated = await api.cancelRun(id);
+      setRun((prev) => (prev?.spec.id === id ? { ...prev, status: updated.status } : prev));
+      onRefreshGlobal();
+    } catch (error) {
+      setCancelError({ id, message: error instanceof Error ? error.message : String(error) });
+    }
   }
 
   async function handleAssignQuestion(qid: string) {
@@ -161,14 +168,17 @@ export function RunDetailView({
           {run.status.stall_reason || "长时间未收到心跳"}。已落盘的数据仍可正常查看；你可以继续等待，或点击右上角「终止运行」。
         </div>
       )}
+      {isRunning && cancelError?.id === runId && (
+        <div className="note warn" role="alert" style={{ marginBottom: 12 }}>{cancelError.message}</div>
+      )}
       {run.status.error && (
         <div className="note bad" style={{ marginBottom: 12 }}>
           运行中断原因：{run.status.error}（中断前已写入事件流的数据全部保留在下方图表中）
         </div>
       )}
 
-      {run.spec.source === "ollama" ? (
-        <OllamaRunBody run={run} events={events} />
+      {run.spec.source !== "pytorch" ? (
+        <InferenceRunDetails key={run.spec.id} run={run} events={events} />
       ) : run.spec.kind === "inference" ? (
         <TorchProbeRunBody run={run} events={events} />
       ) : (
@@ -218,28 +228,28 @@ function TorchProbeRunBody({
               <tbody>
                 <tr>
                   <td>权重与分词器加载耗时 (load_s)</td>
-                  <td className="num">{fmtSec(run.summary?.timing?.load_s)}</td>
+                  <td className="num">{fmtSec(run.summary?.load_s ?? run.summary?.timing?.load_s)}</td>
                   <td>
                     <SourceBadge source="pytorch" kind="inference" /> 子进程计时
                   </td>
                 </tr>
                 <tr>
                   <td>生成阶段耗时 (generate_s)</td>
-                  <td className="num">{fmtSec(run.summary?.timing?.generate_s)}</td>
+                  <td className="num">{fmtSec(run.summary?.generate_s ?? run.summary?.timing?.generate_s)}</td>
                   <td>
                     <SourceBadge source="pytorch" kind="inference" /> 子进程计时
                   </td>
                 </tr>
                 <tr>
                   <td>注意力与激活前向提取耗时 (probe_forward_s)</td>
-                  <td className="num">{fmtSec(run.summary?.timing?.probe_forward_s)}</td>
+                  <td className="num">{fmtSec(run.summary?.probe_forward_s ?? run.summary?.timing?.probe_forward_s)}</td>
                   <td>
                     <SourceBadge source="pytorch" kind="inference" /> eager forward
                   </td>
                 </tr>
                 <tr>
                   <td>总耗时 (total_s)</td>
-                  <td className="num">{fmtSec(run.summary?.timing?.total_s)}</td>
+                  <td className="num">{fmtSec(run.summary?.total_s ?? run.summary?.timing?.total_s)}</td>
                   <td className="mini">端到端合计</td>
                 </tr>
               </tbody>
@@ -365,242 +375,6 @@ function TorchProbeRunBody({
   );
 }
 
-function OllamaRunBody({
-  run,
-  events,
-}: {
-  run: RunRecord;
-  events: RunEvent[];
-}) {
-  const chunks = events.filter((e) => e.type === "chunk");
-  const respChunks = chunks.filter((c) => c.channel === "response");
-  const thinkChunks = chunks.filter((c) => c.channel === "thinking");
-  const respText = respChunks.map((c) => c.text).join("");
-  const thinkText = thinkChunks.map((c) => c.text).join("");
-  const sv = run.summary?.server;
-  const cl = run.summary?.client;
-  const dv = run.summary?.derived || {};
-  const isRunning =
-    run.status.status === "running" || run.status.status === "queued";
-
-  // 逐分块到达速度曲线（平滑窗口 5 个分块）
-  const ratePoints: [number, number][] = [];
-  for (let i = 4; i < chunks.length; i++) {
-    const dt = chunks[i].t - chunks[i - 4].t;
-    if (dt > 0.0005) {
-      ratePoints.push([i + 1, +(4 / dt).toFixed(1)]);
-    }
-  }
-
-  const rateOption = {
-    grid: { left: 48, right: 18, top: 20, bottom: 28 },
-    tooltip: { trigger: "axis" as const },
-    xAxis: {
-      type: "value" as const,
-      name: "分块序号",
-      splitLine: { lineStyle: { color: "#1f2733" } },
-    },
-    yAxis: {
-      type: "value" as const,
-      name: "分块/秒",
-      splitLine: { lineStyle: { color: "#1f2733" } },
-    },
-    series: [
-      {
-        name: "客户端流式到达速率",
-        type: "line" as const,
-        showSymbol: false,
-        data: ratePoints,
-        lineStyle: { width: 1.7, color: "#4c9aff" },
-        itemStyle: { color: "#4c9aff" },
-      },
-    ],
-  };
-
-  const breakdownOption = sv
-    ? {
-        grid: { left: 80, right: 24, top: 26, bottom: 26 },
-        tooltip: { trigger: "axis" as const, axisPointer: { type: "shadow" as const } },
-        legend: { top: 0, textStyle: { color: "#8a95a5", fontSize: 11 } },
-        xAxis: {
-          type: "value" as const,
-          name: "秒 (s)",
-          splitLine: { lineStyle: { color: "#1f2733" } },
-        },
-        yAxis: { type: "category" as const, data: [run.spec.id] },
-        series: [
-          {
-            name: "模型加载",
-            type: "bar" as const,
-            stack: "t",
-            data: [+(sv.load_s || 0).toFixed(4)],
-            itemStyle: { color: "#6b7a90" },
-          },
-          {
-            name: "处理输入",
-            type: "bar" as const,
-            stack: "t",
-            data: [+(sv.prompt_eval_s || 0).toFixed(4)],
-            itemStyle: { color: "#4c9aff" },
-          },
-          {
-            name: "生成输出",
-            type: "bar" as const,
-            stack: "t",
-            data: [+(sv.eval_s || 0).toFixed(4)],
-            itemStyle: { color: "#9b7bff" },
-          },
-        ],
-      }
-    : null;
-
-  return (
-    <>
-      <div className="grid g-main">
-        <div className="card">
-          <h3>生成文本流</h3>
-          <div className="gen" style={{ maxHeight: 420 }}>
-            <div className="prompt">
-              <b>提示词（{run.spec.input?.prompt_chars} 字符）：</b>
-              {"\n"}
-              {run.spec.input?.prompt}
-            </div>
-            {thinkText && (
-              <div className="think">
-                <b>模型思考片段（thinking 通道）：</b>
-                {"\n"}
-                {thinkText}
-              </div>
-            )}
-            <span>{respText || (isRunning ? "生成中…" : "（无回答文本）")}</span>
-            {isRunning && <span className="cursor" />}
-          </div>
-          <ProvenanceBar run={run} />
-        </div>
-
-        <div className="card">
-          <h3>耗时拆解与实测指标（严格区分出处）</h3>
-          {breakdownOption && <EChart option={breakdownOption} height={115} />}
-          <table style={{ marginTop: 6 }}>
-            <thead>
-              <tr>
-                <th>指标</th>
-                <th className="num">数值</th>
-                <th>数据出处</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>模型加载 load_duration</td>
-                <td className="num">{fmtSec(sv?.load_s)}</td>
-                <td>
-                  <SourceBadge source="ollama" /> 服务端报告
-                </td>
-              </tr>
-              <tr>
-                <td>输入 token 数 prompt_eval_count</td>
-                <td className="num">
-                  {sv?.prompt_eval_count ?? (
-                    <span className="na">
-                      {run.summary?.unavailable?.prompt_eval || "等待中"}
-                    </span>
-                  )}
-                </td>
-                <td>
-                  <SourceBadge source="ollama" /> 服务端报告
-                </td>
-              </tr>
-              <tr>
-                <td>处理输入耗时 prompt_eval_duration</td>
-                <td className="num">{fmtSec(sv?.prompt_eval_s)}</td>
-                <td>
-                  <SourceBadge source="ollama" /> 服务端报告
-                </td>
-              </tr>
-              <tr>
-                <td>输入处理速度</td>
-                <td className="num">
-                  {dv.prompt_tok_per_s
-                    ? `${dv.prompt_tok_per_s.toFixed(1)} tok/s`
-                    : "—"}
-                </td>
-                <td className="mini">由上两行派生</td>
-              </tr>
-              <tr>
-                <td>输出 token 数 eval_count</td>
-                <td className="num">{sv?.eval_count ?? "—"}</td>
-                <td>
-                  <SourceBadge source="ollama" /> 服务端报告
-                </td>
-              </tr>
-              <tr>
-                <td>生成输出耗时 eval_duration</td>
-                <td className="num">{fmtSec(sv?.eval_s)}</td>
-                <td>
-                  <SourceBadge source="ollama" /> 服务端报告
-                </td>
-              </tr>
-              <tr>
-                <td>输出生成速度</td>
-                <td className="num">
-                  {dv.eval_tok_per_s ? `${dv.eval_tok_per_s.toFixed(1)} tok/s` : "—"}
-                </td>
-                <td className="mini">由上两行派生</td>
-              </tr>
-              <tr>
-                <td>首分块到达延迟 (TTFT)</td>
-                <td className="num">{fmtSec(cl?.ttft_s)}</td>
-                <td className="mini">工作台客户端测得（含本地通信）</td>
-              </tr>
-              <tr>
-                <td>客户端总墙钟耗时</td>
-                <td className="num">{fmtSec(cl?.wall_s)}</td>
-                <td className="mini">工作台客户端测得</td>
-              </tr>
-              <tr>
-                <td>注意力权重 / 层激活</td>
-                <td className="num na" colSpan={2}>
-                  不可用：Ollama 接口不暴露内部张量；绝不混入 PyTorch 运行数据
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div className="grid g2" style={{ marginTop: 14 }}>
-        <div className="card">
-          <h3>流式分块到达速率（客户端测得）</h3>
-          <EChart option={rateOption} height={190} />
-        </div>
-        <div className="card">
-          <h3>冻结的运行配置 (spec.json)</h3>
-          <pre
-            style={{
-              background: "var(--panel3)",
-              padding: 10,
-              borderRadius: 8,
-              fontSize: 11,
-              color: "var(--muted)",
-              maxHeight: 190,
-              overflow: "auto",
-            }}
-          >
-            {JSON.stringify(
-              {
-                model: run.spec.model,
-                config: run.spec.config,
-                environment: run.spec.environment,
-              },
-              null,
-              2
-            )}
-          </pre>
-        </div>
-      </div>
-    </>
-  );
-}
 
 function TorchRunBody({
   run,
@@ -615,9 +389,12 @@ function TorchRunBody({
 }) {
   const startEv = events.find((e) => e.type === "start");
   const stepEvs = events.filter((e) => e.type === "step");
+  const lrEvents = events.filter((e) =>
+    (e.type === "step" || e.type === "lr") && typeof e.step === "number" && typeof e.lr === "number"
+  );
   const valEvs = events.filter((e) => e.type === "val");
   const paramEvs = events.filter((e) => e.type === "param");
-  const snapEvs = events.filter((e) => e.type === "snapshot");
+  const snapEvs = snapshotMeasurements(run, events.filter((e) => e.type === "snapshot"), valEvs);
 
   const lossOption = {
     grid: { left: 48, right: 18, top: 28, bottom: 28 },
@@ -732,12 +509,12 @@ function TorchRunBody({
     startEv?.layer_groups ||
     Object.keys(stepEvs[0]?.layers || {});
   const heatData: [number, number, number][] = [];
-  let maxHeat = 0.01;
+  let maxHeat = 0.5;
   stepEvs.forEach((ev, xIdx) => {
     layerNames.forEach((ln, yIdx) => {
-      const val = ev.layers?.[ln] ?? 0;
-      const lv = Math.log10(Math.max(val, 1e-5) * 100 + 1);
-      if (lv > maxHeat) maxHeat = lv;
+      const val = ev.layers?.[ln];
+      if (typeof val !== "number" || !Number.isFinite(val)) return;
+      maxHeat = Math.max(maxHeat, Math.min(val, 15));
       heatData.push([xIdx, yIdx, +val.toFixed(4)]);
     });
   });
@@ -746,10 +523,11 @@ function TorchRunBody({
     grid: { left: 68, right: 18, top: 14, bottom: 32 },
     tooltip: {
       position: "top" as const,
+      renderMode: "richText" as const,
       formatter: (p: any) => {
         const stepNum = stepEvs[p.data[0]]?.step;
         const lname = layerNames[p.data[1]];
-        return `步 ${stepNum} · ${lname}<br/>梯度范数: <b>${p.data[2]}</b>`;
+        return `步 ${stepNum} · ${lname}\n梯度范数 ${p.data[2]}`;
       },
     },
     xAxis: {
@@ -764,19 +542,17 @@ function TorchRunBody({
     },
     visualMap: {
       min: 0,
-      max: Math.max(
-        0.5,
-        ...heatData.map((d) => Math.min(d[2], 15))
-      ),
+      max: maxHeat,
       show: false,
       inRange: {
         color: ["#141b26", "#254b7c", "#4c9aff", "#ff9f43", "#ff5d6c"],
       },
+      outOfRange: { color: "#ff5d6c" },
     },
     series: [
       {
         type: "heatmap" as const,
-        data: heatData.map(([x, y, v]) => [x, y, Math.min(v, 15)]),
+        data: heatData,
       },
     ],
   };
@@ -834,11 +610,31 @@ function TorchRunBody({
         </div>
       </div>
 
+      {lrEvents.length > 0 && (
+        <section className="card" style={{ marginTop: 14 }}>
+          <h3>优化器实际学习率
+            <span className="r mini">{run.spec.config.lr_schedule ?? "constant"}</span>
+          </h3>
+          <EChart height={165} option={{
+            grid: { left: 74, right: 34, top: 20, bottom: 28 },
+            tooltip: { trigger: "axis" },
+            xAxis: { type: "value", name: "步", splitLine: { lineStyle: { color: "#1f2733" } } },
+            yAxis: { type: "value", scale: true, axisLabel: {
+              formatter: (value: number) => value === 0 ? "0" : value.toExponential(1),
+            }, splitLine: { lineStyle: { color: "#1f2733" } } },
+            series: [{ name: "学习率", type: "line", showSymbol: lrEvents.length === 1,
+              data: lrEvents.map((event) => [event.step!, event.lr!]),
+              itemStyle: { color: "#ff9f43" }, lineStyle: { width: 1.7 } }],
+          }} />
+        </section>
+      )}
+      <TrainingReplay key={run.spec.id} run={{ ...run, events }} />
+
       <div className="grid g2" style={{ marginTop: 14 }}>
         <div className="card">
           <h3>
             <span>关键步骤权重快照 ({snapEvs.length})</span>
-            <span className="r mini">保存在 artifacts/*.pt · 可直接在内部探针中加载</span>
+            <span className="r mini">各步权重的可用性见训练演化回放</span>
           </h3>
           {snapEvs.length === 0 ? (
             <div className="mini">暂无快照</div>
@@ -870,10 +666,10 @@ function TorchRunBody({
                     {Object.entries(activeSnap.layer_stats).map(([ln, st]) => (
                       <tr key={ln}>
                         <td>{ln}</td>
-                        <td className="num">{st.mean.toFixed(4)}</td>
-                        <td className="num">{st.std.toFixed(4)}</td>
-                        <td className="num">{st.l2.toFixed(2)}</td>
-                        <td className="num">{st.max_abs.toFixed(3)}</td>
+                        <td className="num">{fmtNum(st?.mean, 4)}</td>
+                        <td className="num">{fmtNum(st?.std, 4)}</td>
+                        <td className="num">{fmtNum(st?.l2, 2)}</td>
+                        <td className="num">{fmtNum(st?.max_abs, 3)}</td>
                       </tr>
                     ))}
                   </tbody>

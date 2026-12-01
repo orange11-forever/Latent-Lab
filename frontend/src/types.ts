@@ -1,4 +1,7 @@
 export type ExperimentMode = "ollama" | "pytorch-probe" | "pytorch-train";
+export type InferenceBackend = "ollama" | "openai_compatible";
+export type RunSource = InferenceBackend | "pytorch";
+export type LearningRateSchedule = "constant" | "linear" | "cosine";
 
 export interface OllamaModelItem {
   name: string;
@@ -21,6 +24,77 @@ export interface OllamaStatus {
   loaded?: string[];
 }
 
+export interface InferenceBackendStatus extends OllamaStatus {
+  capabilities?: {
+    warmup: boolean;
+    think: boolean;
+    keep_alive: boolean;
+    options: string[];
+    additional_options?: boolean;
+  };
+}
+
+export type InferenceBackends = Record<InferenceBackend, InferenceBackendStatus>;
+
+export interface StartInferenceRunRequest {
+  backend: InferenceBackend;
+  base_url: string;
+  model: string;
+  prompt: string;
+  system?: string;
+  options: Record<string, unknown>;
+  think?: boolean;
+  keep_alive?: string;
+  warmup: boolean;
+  repetitions: number;
+  question_id?: string;
+  label?: string;
+}
+
+export interface InferenceMeasurements {
+  client?: {
+    ttft_s?: number | null;
+    wall_s?: number | null;
+    chunks?: number;
+  };
+  server?: {
+    total_s?: number | null;
+    load_s?: number | null;
+    prompt_eval_count?: number | null;
+    prompt_eval_s?: number | null;
+    eval_count?: number | null;
+    eval_s?: number | null;
+    done_reason?: string | null;
+  } | null;
+  derived?: {
+    prompt_tok_per_s?: number | null;
+    eval_tok_per_s?: number | null;
+  };
+  unavailable?: Record<string, string>;
+}
+
+export interface InferenceTrial extends InferenceMeasurements {
+  trial: number;
+  status: string;
+  error?: string;
+}
+
+export interface AggregateStats {
+  n: number;
+  mean: number | null;
+  median: number | null;
+  stddev: number | null;
+  min: number | null;
+  max: number | null;
+}
+
+export type AggregateMetric = "ttft_s" | "wall_s" | "eval_tok_per_s";
+
+export interface InferenceSummary extends InferenceMeasurements {
+  trials?: InferenceTrial[];
+  aggregate?: Partial<Record<AggregateMetric, AggregateStats>>;
+}
+
 export interface PyTorchStatus {
   available: boolean;
   error?: string;
@@ -36,6 +110,7 @@ export interface PyTorchStatus {
 
 export interface SystemStatus {
   ollama: OllamaStatus;
+  inference_backends: InferenceBackends;
   pytorch: PyTorchStatus;
   data_dir: string;
 }
@@ -57,7 +132,7 @@ export interface RunSpec {
   id: string;
   seq: number;
   created_at: string;
-  source: "ollama" | "pytorch";
+  source: RunSource;
   kind: "inference" | "training";
   model: Record<string, any>;
   input: Record<string, any>;
@@ -93,6 +168,7 @@ export interface RunRecord {
 }
 
 export interface RunEvent {
+  interrupted?: boolean;
   type:
     | "start"
     | "chunk"
@@ -106,6 +182,10 @@ export interface RunEvent {
     | "error"
     | string;
   t: number;
+  trial?: number;
+  arrival_id?: number;
+  phase?: string;
+  status?: string;
   step?: number;
   channel?: "response" | "thinking" | string;
   text?: string;
@@ -116,12 +196,17 @@ export interface RunEvent {
   sample?: string;
   grad_norm?: number;
   lr?: number;
-  layers?: Record<string, number>;
+  layers?: Record<string, number | null>;
   update_norm?: number;
   dist_from_init?: number;
   tag?: string;
   file?: string;
-  layer_stats?: Record<string, { mean: number; std: number; l2: number; max_abs: number }>;
+  layer_stats?: Record<string, {
+    mean: number | null;
+    std: number | null;
+    l2: number | null;
+    max_abs: number | null;
+  } | null>;
   params?: number;
   total_steps?: number;
   layer_groups?: string[];
@@ -141,7 +226,7 @@ export interface CompareResult {
   comparison: {
     same_source: boolean;
     can_overlay: boolean;
-    source?: "ollama" | "pytorch";
+    source?: RunSource;
     kind?: "inference" | "training";
     control_status: "single_variable" | "identical" | "multi_variable" | "cross_source" | string;
     control_message: string;
@@ -204,12 +289,15 @@ export interface StartProbeRunRequest {
   cache_dir?: string | null;
   snapshot_run_id?: string;
   snapshot_tag?: string;
+  snapshot_step?: number;
+  snapshot_fingerprint?: string;
   prompt: string;
   apply_chat_template?: boolean;
   max_new_tokens?: number;
   max_seq_len?: number;
   temperature?: number;
   dtype?: string;
+  device?: string;
   seed?: number;
   question_id?: string | null;
   label?: string;

@@ -1,32 +1,36 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { EChart, RUN_COLORS } from "../components/EChart";
-import { fmtNum, fmtSec, SourceBadge, StatusBadge } from "../components/Formatters";
+import { fmtNum, fmtSec, snapshotMeasurements, SourceBadge, StatusBadge } from "../components/Formatters";
 import type {
   CompareResult,
   ExperimentMode,
+  InferenceBackend,
+  InferenceSummary,
   ProbeLayerActivation,
   RunRecord,
 } from "../types";
 
 export function CompareView({
   mode,
+  onChangeBackend,
   allRuns,
   initialRunIds,
   onOpenRun,
   onCloneRun,
 }: {
-  mode: "ollama" | "pytorch" | ExperimentMode;
+  mode: InferenceBackend | "pytorch" | ExperimentMode;
+  onChangeBackend?: (backend: InferenceBackend) => void;
   allRuns: RunRecord[];
   initialRunIds: string[];
   onOpenRun: (rid: string) => void;
   onCloneRun: (run: RunRecord) => void;
 }) {
-  const effectiveMode: ExperimentMode =
-    mode === "pytorch" ? "pytorch-train" : mode;
+  const effectiveMode = mode === "pytorch" ? "pytorch-train" : mode;
+  const external = effectiveMode === "ollama" || effectiveMode === "openai_compatible";
 
   const candidates = allRuns.filter((r) => {
-    if (effectiveMode === "ollama") return r.spec.source === "ollama";
+    if (external) return r.spec.source === effectiveMode;
     if (effectiveMode === "pytorch-probe") {
       return r.spec.source === "pytorch" && r.spec.kind === "inference";
     }
@@ -43,6 +47,9 @@ export function CompareView({
   const [cmp, setCmp] = useState<CompareResult | null>(null);
   const [heatRunId, setHeatRunId] = useState<string>("");
   const [err, setErr] = useState<string>("");
+  const measurementState = candidates.filter((r) => selectedIds.includes(r.spec.id)).map((r) =>
+    [r.spec.id, r.status.status, r.summary.aggregate?.wall_s?.n, r.summary.last_step].join("/")
+  ).join(",");
 
   useEffect(() => {
     const validInit = initialRunIds.filter((id) =>
@@ -69,10 +76,12 @@ export function CompareView({
     );
     if (validSelected.length < 2) {
       setCmp(null);
+      setErr("");
       return;
     }
     let alive = true;
     setErr("");
+    setCmp((previous) => previous?.runs.map((r) => r.spec.id).join(",") === validSelected.join(",") ? previous : null);
     api
       .compareRuns(validSelected)
       .then((res) => {
@@ -88,7 +97,7 @@ export function CompareView({
     return () => {
       alive = false;
     };
-  }, [effectiveMode, selectedIds.join(",")]);
+  }, [effectiveMode, selectedIds.join(","), measurementState]);
 
   function toggleRun(id: string) {
     setSelectedIds((prev) =>
@@ -97,20 +106,20 @@ export function CompareView({
   }
 
   const titleText =
-    effectiveMode === "ollama"
-      ? "推理耗时对照（Ollama 链路）"
+    external
+      ? "推理耗时对照"
       : effectiveMode === "pytorch-probe"
       ? "内部层激活对照（PyTorch 探针链路）"
       : "训练曲线对照（PyTorch 训练链路）";
 
   const subText =
-    effectiveMode === "ollama"
-      ? "核对两次推理的配置差异，并把耗时拆分为「加载 · 处理输入 · 生成输出」三段直接比较"
+    external
+      ? "选择同一服务的实验，对照采样设置、首分块延迟和各轮耗时。"
       : effectiveMode === "pytorch-probe"
       ? "核对两次 PyTorch 内部探针的单变量条件（如提示词变化、精度、训练前后快照），将逐层 L2 范数、异常尖峰与稀疏度叠放对照"
       : "核对训练实验的单变量条件，将损失、梯度范数和参数移动曲线叠放在同一坐标系中比较";
 
-  const badgeSource = effectiveMode === "ollama" ? "ollama" : "pytorch";
+  const badgeSource = external ? effectiveMode : "pytorch";
   const badgeKind =
     effectiveMode === "pytorch-probe"
       ? "inference"
@@ -129,9 +138,12 @@ export function CompareView({
       <div className="card" style={{ marginBottom: 14 }}>
         <h3>
           <span>选择参与对照的运行（至少选 2 次，当前已选 {selectedIds.length} 次）</span>
-          <span className="r mini">
-            仅列出同链路同类型运行；Ollama 与 PyTorch 数据绝不混叠
-          </span>
+          {external && onChangeBackend && <label className="r mini">推理后端
+            <select value={effectiveMode} onChange={(e) => onChangeBackend(e.target.value as InferenceBackend)}>
+              <option value="ollama">Ollama</option>
+              <option value="openai_compatible">OpenAI 兼容</option>
+            </select>
+          </label>}
         </h3>
         {candidates.length < 2 ? (
           <div className="note info">
@@ -146,7 +158,7 @@ export function CompareView({
                 <span
                   key={r.spec.id}
                   className={`chip ${
-                    on ? (effectiveMode === "ollama" ? "on" : "on-p") : ""
+                    on ? (external ? "on" : "on-p") : ""
                   }`}
                   onClick={() => toggleRun(r.spec.id)}
                 >
@@ -195,8 +207,14 @@ export function CompareView({
             ))}
           </div>
 
-          {effectiveMode === "ollama" ? (
-            <OllamaCompareBody
+          {!cmp.comparison.can_overlay ? (
+            <div className="chip-list">{cmp.runs.map((r) => (
+              <button key={r.spec.id} className="btn" onClick={() => onOpenRun(r.spec.id)}>
+                {r.spec.id} · {r.spec.environment.base_url || r.spec.source} →
+              </button>
+            ))}</div>
+          ) : external ? (
+            <ExternalCompareBody
               cmp={cmp}
               onOpenRun={onOpenRun}
               onCloneRun={onCloneRun}
@@ -276,7 +294,8 @@ function ConfigDiffTable({
               {row.is_env ? "（环境）" : ""}
             </td>
             {cmp.runs.map((r) => (
-              <td key={r.spec.id}>{String(row.values[r.spec.id] ?? "—")}</td>
+              <td key={r.spec.id}>{typeof row.values[r.spec.id] === "object" && row.values[r.spec.id] !== null
+                ? JSON.stringify(row.values[r.spec.id]) : String(row.values[r.spec.id] ?? "—")}</td>
             ))}
           </tr>
         ))}
@@ -430,10 +449,19 @@ function ProbeCompareBody({
                   (m, a) => Math.max(m, a.max_abs || 0),
                   0
                 );
-                const pLen = sr.prompt_len ?? r.summary?.prompt_len ?? "—";
-                const tLen = sr.total_len ?? r.summary?.total_len ?? "—";
+                const pLen =
+                  sr.prompt_len ??
+                  r.summary?.prompt_tokens ??
+                  r.summary?.prompt_len ??
+                  "—";
+                const tLen =
+                  sr.total_len ??
+                  r.summary?.total_tokens ??
+                  r.summary?.total_len ??
+                  "—";
                 const fwdS =
                   sr.timing?.probe_forward_s ??
+                  r.summary?.probe_forward_s ??
                   r.summary?.timing?.probe_forward_s;
                 return (
                   <tr key={r.spec.id}>
@@ -524,189 +552,103 @@ function ProbeCompareBody({
   );
 }
 
-function OllamaCompareBody({
-  cmp,
-  onOpenRun,
-  onCloneRun,
+function ExternalCompareBody({
+  cmp, onOpenRun, onCloneRun,
 }: {
   cmp: CompareResult;
   onOpenRun: (rid: string) => void;
   onCloneRun: (r: RunRecord) => void;
 }) {
-  const labels = cmp.runs.map(
-    (r) => `${r.spec.id} · ${r.meta.label || r.spec.model?.name}`
-  );
-  const stackOption = {
-    grid: { left: 165, right: 24, top: 30, bottom: 28 },
-    tooltip: { trigger: "axis" as const, axisPointer: { type: "shadow" as const } },
+  const native = cmp.comparison.source === "ollama";
+  const axisLabels = cmp.runs.map((r) => r.spec.id);
+  const measurements: InferenceSummary[] = cmp.runs.map((r) => r.summary);
+  const trialMetrics = [
+    { name: "首分块延迟", source: "客户端", cells: measurements.map((m) => fmtSec(m.client?.ttft_s)) },
+    { name: "整轮耗时", source: "客户端", cells: measurements.map((m) => fmtSec(m.client?.wall_s)) },
+    ...(native ? [
+      { name: "模型加载", source: "Ollama", cells: measurements.map((m) => fmtSec(m.server?.load_s)) },
+      { name: "处理输入", source: "Ollama", cells: measurements.map((m) => fmtSec(m.server?.prompt_eval_s)) },
+      { name: "生成输出", source: "Ollama", cells: measurements.map((m) => fmtSec(m.server?.eval_s)) },
+      { name: "输入处理速度 (tok/s)", source: "token 数 ÷ 服务端耗时",
+        cells: measurements.map((m) => fmtNum(m.derived?.prompt_tok_per_s, 1)) },
+      { name: "输出生成速度 (tok/s)", source: "token 数 ÷ 服务端耗时",
+        cells: measurements.map((m) => fmtNum(m.derived?.eval_tok_per_s, 1)) },
+    ] : []),
+  ];
+  const option = {
+    grid: { left: 85, right: 24, top: 38, bottom: 28 },
+    tooltip: { trigger: "axis" as const, renderMode: "richText" as const },
     legend: { top: 0, textStyle: { color: "#8a95a5", fontSize: 11 } },
-    xAxis: {
-      type: "value" as const,
-      name: "秒 (s)",
-      splitLine: { lineStyle: { color: "#1f2733" } },
-    },
-    yAxis: { type: "category" as const, data: labels },
-    series: [
-      {
-        name: "模型加载 (load)",
-        type: "bar" as const,
-        stack: "total",
-        data: cmp.runs.map((r) => +(r.summary?.server?.load_s || 0).toFixed(4)),
-        itemStyle: { color: "#6b7a90" },
-      },
-      {
-        name: "处理输入 (prompt_eval)",
-        type: "bar" as const,
-        stack: "total",
-        data: cmp.runs.map((r) => +(r.summary?.server?.prompt_eval_s || 0).toFixed(4)),
-        itemStyle: { color: "#4c9aff" },
-      },
-      {
-        name: "生成输出 (eval)",
-        type: "bar" as const,
-        stack: "total",
-        data: cmp.runs.map((r) => +(r.summary?.server?.eval_s || 0).toFixed(4)),
-        itemStyle: { color: "#9b7bff" },
-      },
-    ],
+    xAxis: { type: "value" as const, name: "s", splitLine: { lineStyle: { color: "#262e3a" } } },
+    yAxis: { type: "category" as const, data: axisLabels },
+    series: native
+      ? [
+          { name: "模型加载", values: measurements.map((m) => m.server?.load_s), color: "#6b7a90" },
+          { name: "处理输入", values: measurements.map((m) => m.server?.prompt_eval_s), color: "#4c9aff" },
+          { name: "生成输出", values: measurements.map((m) => m.server?.eval_s), color: "#9b7bff" },
+        ].map(({ name, values, color }) => ({
+          name, type: "bar" as const, stack: "duration", itemStyle: { color }, data: values.map((v) => v ?? null),
+        }))
+      : [
+          { name: "首分块", type: "bar" as const, itemStyle: { color: "#4c9aff" },
+            data: measurements.map((m) => m.aggregate?.ttft_s?.median ?? null) },
+          { name: "整轮耗时", type: "bar" as const, itemStyle: { color: "#36c5a0" },
+            data: measurements.map((m) => m.aggregate?.wall_s?.median ?? null) },
+        ],
   };
 
   return (
     <>
       <div className="grid g2">
-        <div className="card">
-          <h3>配置差异表（高亮行即改动项）</h3>
+        <div className="card" style={{ overflowX: "auto" }}>
+          <h3>配置差异</h3>
           <ConfigDiffTable cmp={cmp} onOpenRun={onOpenRun} onCloneRun={onCloneRun} />
         </div>
         <div className="card">
-          <h3>三阶段耗时堆叠对照（Ollama 服务端报告）</h3>
-          <EChart option={stackOption} height={Math.max(180, cmp.runs.length * 64)} />
+          <h3>{native ? "最近一轮 · 服务端分段耗时" : "各轮中位数 · 客户端计时"}</h3>
+          <EChart option={option} height={Math.max(180, cmp.runs.length * 56)} />
+          {native && <div className="mini">缺少服务端读数的阶段留空。</div>}
         </div>
       </div>
-
-      <div className="card" style={{ marginTop: 14 }}>
-        <h3>逐项指标对照与数据出处</h3>
+      <div className="card" style={{ marginTop: 14, overflowX: "auto" }}>
+        <h3>重复测量 <span className="r mini">只统计完成的测量轮次</span></h3>
         <table>
-          <thead>
-            <tr>
-              <th>指标</th>
-              {cmp.runs.map((r) => (
-                <th key={r.spec.id} className="num">
-                  {r.spec.id} ({r.meta.label || r.spec.model?.name})
-                </th>
-              ))}
-              <th>出处说明</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>模型加载耗时 load_duration</td>
-              {cmp.runs.map((r) => (
-                <td key={r.spec.id} className="num">
-                  {fmtSec(r.summary?.server?.load_s)}
-                </td>
-              ))}
-              <td>
-                <SourceBadge source="ollama" /> 服务端报告
-              </td>
-            </tr>
-            <tr>
-              <td>输入 token 数 prompt_eval_count</td>
-              {cmp.runs.map((r) => (
-                <td key={r.spec.id} className="num">
-                  {r.summary?.server?.prompt_eval_count ?? "—"}
-                </td>
-              ))}
-              <td>
-                <SourceBadge source="ollama" /> 服务端报告
-              </td>
-            </tr>
-            <tr>
-              <td>处理输入耗时 prompt_eval_duration</td>
-              {cmp.runs.map((r) => (
-                <td key={r.spec.id} className="num">
-                  {fmtSec(r.summary?.server?.prompt_eval_s)}
-                </td>
-              ))}
-              <td>
-                <SourceBadge source="ollama" /> 服务端报告
-              </td>
-            </tr>
-            <tr>
-              <td>输入处理速度 (tok/s)</td>
-              {cmp.runs.map((r) => (
-                <td key={r.spec.id} className="num">
-                  {r.summary?.derived?.prompt_tok_per_s
-                    ? `${r.summary.derived.prompt_tok_per_s.toFixed(1)} tok/s`
-                    : "—"}
-                </td>
-              ))}
-              <td className="mini">派生值</td>
-            </tr>
-            <tr>
-              <td>输出 token 数 eval_count</td>
-              {cmp.runs.map((r) => (
-                <td key={r.spec.id} className="num">
-                  {r.summary?.server?.eval_count ?? "—"}
-                </td>
-              ))}
-              <td>
-                <SourceBadge source="ollama" /> 服务端报告
-              </td>
-            </tr>
-            <tr>
-              <td>生成输出耗时 eval_duration</td>
-              {cmp.runs.map((r) => (
-                <td key={r.spec.id} className="num">
-                  {fmtSec(r.summary?.server?.eval_s)}
-                </td>
-              ))}
-              <td>
-                <SourceBadge source="ollama" /> 服务端报告
-              </td>
-            </tr>
-            <tr>
-              <td>输出生成速度 (tok/s)</td>
-              {cmp.runs.map((r) => (
-                <td key={r.spec.id} className="num">
-                  {r.summary?.derived?.eval_tok_per_s
-                    ? `${r.summary.derived.eval_tok_per_s.toFixed(1)} tok/s`
-                    : "—"}
-                </td>
-              ))}
-              <td className="mini">派生值</td>
-            </tr>
-            <tr>
-              <td>首分块到达延迟 (TTFT)</td>
-              {cmp.runs.map((r) => (
-                <td key={r.spec.id} className="num">
-                  {fmtSec(r.summary?.client?.ttft_s)}
-                </td>
-              ))}
-              <td className="mini">工作台测得（含本地通信）</td>
-            </tr>
-            <tr>
-              <td>注意力 / 层激活</td>
-              <td colSpan={cmp.runs.length} className="na" style={{ textAlign: "center" }}>
-                不可用：Ollama 接口不提供模型内部数据
-              </td>
-              <td className="mini">—</td>
-            </tr>
-          </tbody>
+          <thead><tr><th>运行</th><th className="num">完成 / 计划</th><th className="num">首分块中位数</th>
+            <th className="num">整轮中位数</th><th className="num">整轮标准差</th>
+            <th className="num">最近一轮输入 / 输出 token</th>
+            {native && <th className="num">生成速度中位数</th>}
+          </tr></thead>
+          <tbody>{cmp.runs.map((run, i) => {
+            const { aggregate, server } = measurements[i];
+            const wall = aggregate?.wall_s;
+            return <tr key={run.spec.id}>
+              <td>{run.spec.id}</td><td className="num">{wall?.n ?? 0} / {run.spec.config.repetitions ?? 1}</td>
+              <td className="num">{fmtSec(aggregate?.ttft_s?.median)}</td>
+              <td className="num">{fmtSec(wall?.median)}</td><td className="num">{fmtSec(wall?.stddev)}</td>
+              <td className="num">{server?.prompt_eval_count ?? "—"} / {server?.eval_count ?? "—"}</td>
+              {native && <td className="num">{fmtNum(aggregate?.eval_tok_per_s?.median, 1)} tok/s</td>}
+            </tr>;
+          })}</tbody>
         </table>
+        <details className="mini" style={{ marginTop: 10 }}>
+          <summary>最近一轮的逐项读数与出处</summary>
+          <table>
+            <thead><tr><th>指标</th><th>出处</th>{axisLabels.map((id) => <th className="num" key={id}>{id}</th>)}</tr></thead>
+            <tbody>{trialMetrics.map((metric) => <tr key={metric.name}>
+              <td>{metric.name}</td><td>{metric.source}</td>
+              {metric.cells.map((cell, i) => <td className="num" key={axisLabels[i]}>{cell}</td>)}
+            </tr>)}</tbody>
+          </table>
+        </details>
       </div>
-
       <div className="grid g2" style={{ marginTop: 14 }}>
         {cmp.runs.map((r) => (
           <div key={r.spec.id} className="card">
-            <h3>
-              <span>
-                {r.spec.id} · {r.meta.label}
-              </span>
-              <span className="r mini">{r.spec.input?.prompt_chars} 字提示词</span>
+            <h3>{r.spec.id} · {r.meta.label || r.spec.model.name}
+              <span className="r mini">{cmp.series[r.spec.id]?.trial ? `第 ${cmp.series[r.spec.id].trial} 轮` : "等待测量"}</span>
             </h3>
             <div className="gen" style={{ maxHeight: 200 }}>
-              <div className="prompt">{r.spec.input?.prompt}</div>
+              <div className="prompt">{r.spec.input.prompt}</div>
               {cmp.series[r.spec.id]?.text || "（无输出）"}
             </div>
           </div>
@@ -741,7 +683,7 @@ function TorchCompareBody({
       lineStyle: { width: 1.9, color },
       itemStyle: { color },
     });
-    const snaps = (sdata.snapshots || []).filter((s: any) => typeof s.loss === "number");
+    const snaps = snapshotMeasurements(r, sdata.snapshots || [], sdata.vals || []).filter((s) => typeof s.loss === "number");
     if (snaps.length > 0) {
       lossSeries.push({
         name: `${r.spec.id} 快照`,
@@ -832,8 +774,8 @@ function TorchCompareBody({
   const heatData: [number, number, number][] = [];
   hSteps.forEach((ev: any, xIdx: number) => {
     layerNames.forEach((ln, yIdx) => {
-      const val = ev.layers?.[ln] ?? 0;
-      heatData.push([xIdx, yIdx, Math.min(+val.toFixed(4), 15)]);
+      const val = ev.layers?.[ln];
+      if (typeof val === "number" && Number.isFinite(val)) heatData.push([xIdx, yIdx, val]);
     });
   });
 
@@ -867,7 +809,7 @@ function TorchCompareBody({
     <>
       <div className="grid" style={{ gridTemplateColumns: "1.65fr 1fr" }}>
         <div className="card">
-          <h3>训练损失曲线对照（◆ 为已保存的关键快照）</h3>
+          <h3>训练损失曲线对照（◆ 为采集快照的步骤）</h3>
           <EChart option={lossOption} height={280} />
         </div>
         <div className="card">
