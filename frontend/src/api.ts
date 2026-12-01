@@ -2,18 +2,24 @@ import type {
   AttentionSlice,
   CharSnapshotItem,
   CompareResult,
+  InferenceBackend,
+  InferenceBackends,
+  InferenceBackendStatus,
   LocalModelValidation,
   OllamaStatus,
   ProbeConfig,
   ProbeOverview,
   Question,
   RunRecord,
+  RunEvent,
+  RunStatus,
+  StartInferenceRunRequest,
   StartProbeRunRequest,
   SystemStatus,
   TokenDrilldown,
 } from "./types";
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
+export async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json" },
     ...init,
@@ -22,7 +28,13 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     let detail = `HTTP ${res.status}`;
     try {
       const data = await res.json();
-      detail = data.detail || JSON.stringify(data);
+      if (Array.isArray(data.detail)) {
+        detail = data.detail.map((issue: { loc?: string[]; msg?: string }) =>
+          [issue.loc?.slice(1).join("."), issue.msg].filter(Boolean).join(" · ")
+        ).join("\n");
+      } else {
+        detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data);
+      }
     } catch {
       // ignore
     }
@@ -32,6 +44,14 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getInferenceBackends: () => req<InferenceBackends>("/api/inference/backends"),
+  setInferenceBackendUrl: (backend: InferenceBackend, url: string) =>
+    req<InferenceBackendStatus>(`/api/inference/backends/${backend}/url`, {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
+  startInferenceRun: (body: StartInferenceRunRequest) =>
+    req<RunRecord>("/api/runs/inference", { method: "POST", body: JSON.stringify(body) }),
   getSystemStatus: () => req<SystemStatus>("/api/system/status"),
   startOllama: () => req<OllamaStatus>("/api/system/start-ollama", { method: "POST" }),
   setOllamaUrl: (url: string) =>
@@ -62,7 +82,7 @@ export const api = {
   },
   getRun: (rid: string) => req<RunRecord>(`/api/runs/${rid}`),
   pollEvents: (rid: string, offset: number) =>
-    req<{ events: any[]; next_offset: number; status: any; summary?: any }>(
+    req<{ events: RunEvent[]; next_offset: number; status: RunStatus; summary?: RunRecord["summary"] }>(
       `/api/runs/${rid}/events?offset=${offset}`
     ),
   patchRun: (rid: string, body: { question_id?: string | null; label?: string; note?: string }) =>

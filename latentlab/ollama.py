@@ -1,179 +1,147 @@
-"""链路 A：Ollama。
-
-只记录 Ollama 自己报告的数据和工作台测得的数据，两者分开标注。
-Ollama 不提供模型内部数据，这里也不会生成或补齐这类数据。
-"""
+"""Ollama 原生模型发现、空提示词预加载和 NDJSON 推理协议。"""
 
 from __future__ import annotations
 
-import json
-import threading
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from .store import RunWriter
+from .inference_adapter import InferenceAdapter, InferenceError, check_response, json_object, response_object
 
 DEFAULT_URL = "http://127.0.0.1:11434"
 
 
-class OllamaClient:
-    def __init__(self, base_url: str = DEFAULT_URL):
-        self.base_url = base_url.rstrip("/")
+class OllamaClient(InferenceAdapter):
+    source = "ollama"
+    label = "Ollama"
+    method = "POST /api/generate（stream=true，NDJSON）"
+    metrics = ("load_duration", "prompt_eval_count", "prompt_eval_duration",
+               "eval_count", "eval_duration", "total_duration")
+    options = (
+        "temperature", "num_predict", "num_ctx", "seed", "top_p", "top_k", "min_p",
+        "repeat_penalty", "repeat_last_n", "presence_penalty", "frequency_penalty", "stop",
+        "num_keep", "typical_p", "num_batch", "num_gpu", "main_gpu", "use_mmap", "num_thread",
+        "draft_num_predict", "mirostat", "mirostat_tau", "mirostat_eta", "tfs_z", "use_mlock",
+    )
+    supports_warmup = supports_think = supports_keep_alive = True
+    # 原生服务的硬件和采样参数随版本变化，旧实验的全部选项应原样传给该服务。
+    supports_extra_options = True
 
-    def _get(self, path: str, timeout: float = 3.0) -> Any:
-        r = httpx.get(self.base_url + path, timeout=timeout)
-        r.raise_for_status()
-        return r.json()
+    def __init__(self, base_url: str = DEFAULT_URL, transport: Any = None):
+        super().__init__(base_url, transport)
 
-    def _post(self, path: str, body: dict, timeout: float = 10.0) -> Any:
-        r = httpx.post(self.base_url + path, json=body, timeout=timeout)
-        r.raise_for_status()
-        return r.json()
-
-    def status(self) -> dict:
+    def discover(self, client: httpx.Client) -> dict:
+        version = response_object(client.get(self.base_url + "/api/version")).get("version")
+        result: dict = {"version": version, "models": []}
         try:
-            version = self._get("/api/version").get("version")
-        except Exception as e:  # noqa: BLE001
-            return {"connected": False, "url": self.base_url, "error": f"无法连接 Ollama：{type(e).__name__}"}
-        out: dict[str, Any] = {"connected": True, "url": self.base_url, "version": version}
-        try:
-            out["models"] = [
+            tags = response_object(client.get(self.base_url + "/api/tags"))
+            result["models"] = [
                 {"name": m["name"], "digest": m.get("digest"), "size": m.get("size"),
-                 "details": m.get("details", {}), "remote": bool(m.get("remote_host"))}
-                for m in self._get("/api/tags").get("models", [])
+                 "modified_at": m.get("modified_at"), "details": m.get("details", {}),
+                 "remote": bool(m.get("remote_host"))}
+                for m in tags["models"]
             ]
-        except Exception:  # noqa: BLE001
-            out["models"] = []
-        try:
-            out["loaded"] = [m["name"] for m in self._get("/api/ps").get("models", [])]
-        except Exception:  # noqa: BLE001
-            out["loaded"] = []
-        return out
-
-    def model_info(self, name: str) -> dict:
-        """记录模型的精确身份：digest、参数量、量化方式。同名不等于同一个模型。"""
-        info: dict[str, Any] = {"name": name}
-        try:
-            for m in self._get("/api/tags").get("models", []):
-                if m["name"] == name:
-                    info["digest"] = m.get("digest")
-                    info["size_bytes"] = m.get("size")
-                    info["modified_at"] = m.get("modified_at")
-        except Exception:  # noqa: BLE001
+        except (httpx.HTTPError, InferenceError, KeyError, TypeError):
             pass
         try:
-            show = self._post("/api/show", {"model": name})
-            d = show.get("details", {})
-            info.update({
-                "family": d.get("family"),
-                "parameter_size": d.get("parameter_size"),
-                "quantization": d.get("quantization_level"),
-                "format": d.get("format"),
-                "capabilities": show.get("capabilities"),
-            })
-        except Exception:  # noqa: BLE001
+            ps = response_object(client.get(self.base_url + "/api/ps"))
+            result["loaded"] = [m["name"] for m in ps["models"]]
+        except (httpx.HTTPError, InferenceError, KeyError, TypeError):
+            pass
+        return result
+
+    def model_info(self, name: str, status: dict | None = None) -> dict:
+        info: dict[str, Any] = {"name": name}
+        for model in (status if status is not None else self.status()).get("models", []):
+            if name == model["name"]:
+                info.update(digest=model.get("digest"), size_bytes=model.get("size"),
+                            modified_at=model.get("modified_at"))
+                break
+        try:
+            with httpx.Client(**self.http_settings(), timeout=10) as client:
+                show = response_object(client.post(self.base_url + "/api/show", json={"model": name}))
+            details = show.get("details") or {}
+            info.update(family=details.get("family"), parameter_size=details.get("parameter_size"),
+                        quantization=details.get("quantization_level"), format=details.get("format"),
+                        capabilities=show.get("capabilities"))
+        except (httpx.HTTPError, InferenceError, AttributeError):
             pass
         return info
 
+    def environment(self, model: str, status: dict) -> dict:
+        loaded = status.get("loaded")
+        return {**super().environment(model, status), "ollama_version": status.get("version"),
+                "ollama_url": self.base_url, "model_loaded_before_run": model in loaded if loaded is not None else None}
+
+    async def warmup(self, client: httpx.AsyncClient, spec: dict) -> None:
+        # 空提示词只加载模型。给预热单独的驻留时间，测量轮次仍使用冻结的 keep_alive。
+        body = {"model": spec["model"]["name"], "prompt": "", "stream": False,
+                "options": spec["config"]["options"], "keep_alive": "5m"}
+        result = response_object(await client.post(self.base_url + "/api/generate", json=body))
+        if result.get("done") is not True or result.get("done_reason") == "unload":
+            raise InferenceError("Ollama 未确认预加载完成")
+
+    async def generate(self, client: httpx.AsyncClient, spec: dict) -> AsyncIterator[tuple[float, dict]]:
+        config = spec["config"]
+        body = {"model": spec["model"]["name"], "prompt": spec["input"]["prompt"],
+                "stream": True, "options": config["options"]}
+        if spec["input"].get("system"):
+            body["system"] = spec["input"]["system"]
+        if config.get("think") is not None:
+            body["think"] = config["think"]
+        if config.get("keep_alive") not in (None, ""):
+            body["keep_alive"] = config["keep_alive"]
+        async with client.stream("POST", self.base_url + "/api/generate", json=body) as response:
+            check_response(response)
+            arrival_id = 0
+            async for line in response.aiter_lines():
+                if not line.strip():
+                    continue
+                arrival_id += 1
+                received_at = time.perf_counter()
+                msg = json_object(line)
+                if not any(key in msg for key in ("done", "thinking", "response")):
+                    raise InferenceError("Ollama 分块缺少生成字段")
+                if "done" in msg and type(msg["done"]) is not bool:
+                    raise InferenceError("Ollama 的 done 标记格式不正确")
+                for key in ("thinking", "response"):
+                    text = msg.get(key)
+                    if text is not None and not isinstance(text, str):
+                        raise InferenceError("Ollama 分块文本格式不正确")
+                    if text:
+                        yield received_at, {"type": "chunk", "arrival_id": arrival_id, "channel": key, "text": text}
+                if msg.get("done") is True:
+                    excluded = {"response", "thinking", "context", "model", "created_at", "done"}
+                    stats = {k: value for k, value in msg.items() if k not in excluded}
+                    for key in self.metrics:
+                        value = stats.get(key)
+                        if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+                            raise InferenceError("Ollama 返回了无效的原生统计值")
+                    yield received_at, {"type": "final", "arrival_id": arrival_id, "stats": stats}
+                    return
+        raise InferenceError("Ollama 数据流在 done 结束标记前关闭")
+
 
 def build_spec(client: OllamaClient, req: dict) -> dict:
-    """在运行开始前冻结全部条件。"""
-    st = client.status()
-    if not st.get("connected"):
-        raise RuntimeError(st.get("error", "Ollama 未连接"))
-    model = req["model"]
-    options = {k: v for k, v in (req.get("options") or {}).items() if v is not None}
-    return {
-        "source": "ollama",
-        "kind": "inference",
-        "model": client.model_info(model),
-        "input": {"prompt": req["prompt"], "system": req.get("system") or None,
-                  "prompt_chars": len(req["prompt"])},
-        "config": {"options": options, "think": req.get("think"), "keep_alive": req.get("keep_alive")},
-        "capture": {
-            "method": "POST /api/generate（stream=true）",
-            "server_reported": ["load_duration", "prompt_eval_count", "prompt_eval_duration",
-                                "eval_count", "eval_duration", "total_duration"],
-            "client_measured": ["首个分块到达时间", "每个流式分块的到达时间"],
-            "not_available": {"attention": "Ollama 接口不提供", "activations": "Ollama 接口不提供"},
-        },
-        "environment": {
-            "runtime": "Ollama",
-            "ollama_version": st.get("version"),
-            "ollama_url": client.base_url,
-            "model_loaded_before_run": model in st.get("loaded", []),
-        },
-    }
+    """供旧调用者使用的创建入口。"""
+    return client.at_url(client.base_url).build_spec(req)
 
 
 class OllamaRunner:
-    """在后台线程里执行一次生成，把数据写进运行目录。"""
+    """旧 Python 入口复用统一测量与取消逻辑。"""
 
     def __init__(self, client: OllamaClient):
+        from .inference import InferenceRegistry, InferenceRunner
+
         self.client = client
-        self._cancel: dict[str, threading.Event] = {}
+        registry = InferenceRegistry(adapters=[client])
+        self._runner = InferenceRunner(registry)
 
     def start(self, run_dir: Path, spec: dict) -> None:
-        ev = threading.Event()
-        self._cancel[spec["id"]] = ev
-        threading.Thread(target=self._run, args=(Path(run_dir), spec, ev), daemon=True).start()
+        self._runner.start(run_dir, spec)
 
     def cancel(self, rid: str) -> bool:
-        ev = self._cancel.get(rid)
-        if ev:
-            ev.set()
-            return True
-        return False
-
-    def _run(self, run_dir: Path, spec: dict, cancel: threading.Event) -> None:
-        w = RunWriter(run_dir)
-        w.status("running")
-        body: dict[str, Any] = {
-            "model": spec["model"]["name"],
-            "prompt": spec["input"]["prompt"],
-            "stream": True,
-            "options": spec["config"]["options"],
-        }
-        if spec["input"].get("system"):
-            body["system"] = spec["input"]["system"]
-        if spec["config"].get("think") is not None:
-            body["think"] = spec["config"]["think"]
-        if spec["config"].get("keep_alive"):
-            body["keep_alive"] = spec["config"]["keep_alive"]
-        t0 = time.perf_counter()
-        w.event({"type": "start", "t": 0.0, "wall": time.time()})
-        try:
-            with httpx.stream("POST", self.client.base_url + "/api/generate", json=body,
-                              timeout=httpx.Timeout(10.0, read=600.0)) as r:
-                if r.status_code != 200:
-                    r.read()
-                    raise RuntimeError(f"Ollama 返回 {r.status_code}：{r.text[:300]}")
-                for line in r.iter_lines():
-                    if cancel.is_set():
-                        w.event({"type": "error", "t": time.perf_counter() - t0, "message": "用户取消"})
-                        w.status("cancelled")
-                        return
-                    if not line:
-                        continue
-                    t = time.perf_counter() - t0
-                    msg = json.loads(line)
-                    if msg.get("error"):
-                        raise RuntimeError(msg["error"])
-                    if msg.get("thinking"):
-                        w.event({"type": "chunk", "t": t, "channel": "thinking", "text": msg["thinking"]})
-                    if msg.get("response"):
-                        w.event({"type": "chunk", "t": t, "channel": "response", "text": msg["response"]})
-                    if msg.get("done"):
-                        stats = {k: v for k, v in msg.items()
-                                 if k not in ("response", "thinking", "context", "model", "created_at", "done")}
-                        w.event({"type": "final", "t": t, "stats": stats})
-            w.status("done")
-        except Exception as e:  # noqa: BLE001
-            w.event({"type": "error", "t": time.perf_counter() - t0, "message": str(e) or type(e).__name__})
-            w.status("failed", error=str(e) or type(e).__name__)
-        finally:
-            w.close()
-            self._cancel.pop(spec["id"], None)
+        return self._runner.cancel(rid)

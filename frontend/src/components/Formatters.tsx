@@ -1,4 +1,14 @@
-import type { RunRecord } from "../types";
+import type { RunEvent, RunRecord } from "../types";
+
+export function snapshotMeasurements(run: RunRecord, snapshots: RunEvent[], validations: RunEvent[]): RunEvent[] {
+  if (run.spec.capture?.replay) return snapshots;
+  // v0.2 copied initial validation loss into loss and best-ever validation loss into final.
+  return snapshots.map((s) => {
+    if (s.step === 0) return { ...s, loss: undefined };
+    if (s.tag === "final") return { ...s, val_loss: validations.find((v) => v.step === s.step)?.val_loss };
+    return s;
+  });
+}
 
 export function fmtSec(v: number | null | undefined): string {
   if (v === null || v === undefined || Number.isNaN(v)) return "—";
@@ -19,9 +29,8 @@ export function SourceBadge({
   source: "ollama" | "pytorch" | string;
   kind?: "inference" | "training" | string;
 }) {
-  if (source === "ollama") {
-    return <span className="src o">Ollama</span>;
-  }
+  if (source === "ollama") return <span className="src o">Ollama</span>;
+  if (source === "openai_compatible") return <span className="src compat">OpenAI 兼容</span>;
   if (kind === "inference") {
     return <span className="src p">PyTorch · 探针</span>;
   }
@@ -64,26 +73,27 @@ export function ConclusionBadge({ conclusion }: { conclusion: string }) {
 
 export function ProvenanceBar({ run }: { run: RunRecord }) {
   const s = run.spec;
-  if (s.source === "ollama") {
-    const dig = s.model?.digest ? String(s.model.digest).slice(0, 12) : "未知摘要";
+  if (s.source !== "pytorch") {
+    const dig = s.model?.digest ? String(s.model.digest).slice(0, 12) : null;
+    const loaded = s.environment?.model_loaded_before_run;
     return (
       <div className="prov">
         <span>
-          <b>来源</b> Ollama {s.environment?.ollama_version || ""}
+          <b>来源</b> {s.environment?.runtime || s.source} {s.environment?.ollama_version || ""}
         </span>
         <span>
-          <b>模型</b> {s.model?.name} ({dig})
+          <b>模型</b> {s.model?.name} {dig && `(${dig})`}
         </span>
         <span>
           <b>运行编号</b> {s.id}
         </span>
         <span>
-          <b>采集</b> {s.capture?.method || "/api/generate 流式"}
+          <b>采集</b> {s.capture?.method || "—"}
         </span>
-        <span>
-          <b>启动前已驻留显存</b>{" "}
-          {s.environment?.model_loaded_before_run ? "是（热启动）" : "否（冷启动）"}
-        </span>
+        <span><b>服务地址</b> {s.environment?.base_url || s.environment?.ollama_url || "未知"}</span>
+        {s.source === "ollama" && (
+          <span><b>实验前模型已加载</b> {loaded == null ? "未知" : loaded ? "是" : "否"}</span>
+        )}
       </div>
     );
   }
@@ -108,10 +118,11 @@ export function ProvenanceBar({ run }: { run: RunRecord }) {
       run.summary?.model?.dtype || s.model?.dtype || s.config?.dtype || "auto";
     const device =
       run.summary?.model?.device || s.environment?.device || "cpu";
+    const sourceType = s.model?.source_type ?? s.model?.model_source;
     const srcKind =
-      s.model?.model_source === "local_dir"
+      sourceType === "local_dir"
         ? "本机目录"
-        : s.model?.model_source === "char_snapshot"
+        : sourceType === "char_snapshot"
         ? `自训练快照 ${s.model?.snapshot_run_id || ""}${
             s.model?.snapshot_tag ? `/${s.model.snapshot_tag}` : ""
           }${snapStep !== null ? ` @步${snapStep}` : ""}`

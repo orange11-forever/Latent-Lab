@@ -17,6 +17,7 @@ import inspect
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -26,7 +27,8 @@ from typing import Any
 
 import numpy as np
 
-from .corpus import load_corpus
+from .checkpoints import load_weights, training_corpus
+from .replay import archived_snapshot
 from .store import TERMINAL, RunWriter, read_json, write_json
 
 DEFAULT_HF_ENDPOINT = "https://hf-mirror.com"
@@ -222,21 +224,46 @@ def build_probe_spec(
             snap_tag = snap_tag[len("snap_") :]
         if snap_tag.endswith(".pt"):
             snap_tag = snap_tag[:-3]
+        if not re.fullmatch(r"run-\d+", snap_run_id) or not re.fullmatch(r"[\w-]+", snap_tag):
+            raise ValueError("训练运行编号或快照标记无效")
         parent_dir = Path(runs_dir) / snap_run_id
         parent_spec = read_json(parent_dir / "spec.json")
-        if not parent_spec or parent_spec.get("kind") != "training":
+        if (not parent_spec or parent_spec.get("id") != snap_run_id or
+                (parent_spec.get("source"), parent_spec.get("kind")) != ("pytorch", "training")):
             raise ValueError(f"找不到训练运行 {snap_run_id}")
-        snap_file = parent_dir / "artifacts" / f"snap_{snap_tag}.pt"
-        if not snap_file.is_file():
-            raise ValueError(f"运行 {snap_run_id} 中不存在快照 snap_{snap_tag}.pt")
-        snap_sha = hashlib.sha256(snap_file.read_bytes()).hexdigest()[:16]
+        step = req.get("snapshot_step")
+        if step is not None and (type(step) is not int or step < 0):
+            raise ValueError("快照步数必须是非负整数")
+        modern = "replay" in parent_spec.get("capture", {})
+        if step is None or not modern:
+            snap_file = parent_dir / "artifacts" / f"snap_{snap_tag}.pt"
+            if not snap_file.is_file() or not snap_file.resolve().is_relative_to(parent_dir.resolve()):
+                raise ValueError(f"运行 {snap_run_id} 中不存在快照 snap_{snap_tag}.pt")
+            saved = load_weights(snap_file, parent_spec, metadata=True)
+            if saved.get("tag") != snap_tag or (step is not None and saved["step"] != step):
+                raise ValueError("标签文件中的快照已与所选标记或步数不符")
+            step = saved["step"]
+        recorded_digest = None
+        if modern:
+            # Resolve a frozen step even after the best alias has advanced.
+            snap_file, recorded_digest = archived_snapshot(parent_dir, step, snap_tag)
+        try:
+            with snap_file.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        except OSError as exc:
+            raise ValueError("所选权重文件已不可读，请刷新快照列表") from exc
+        expected_digest = req.get("snapshot_fingerprint")
+        if (recorded_digest is not None and digest != recorded_digest
+                or expected_digest is not None and expected_digest not in (digest, digest[:16])):
+            raise ValueError("权重 SHA-256 指纹与冻结记录不符，无法复现所选快照")
         model_info = {
             "source_type": "char_snapshot",
             "name": f"{parent_spec['model']['name']}@{snap_run_id}:{snap_tag}",
             "snapshot_run_id": snap_run_id,
             "snapshot_tag": snap_tag,
+            "snapshot_step": step,
             "snapshot_path": str(snap_file.resolve()),
-            "fingerprint": snap_sha,
+            "fingerprint": digest[:16],
             "arch": "CharTransformer",
             "n_layer": parent_spec["model"]["n_layer"],
             "n_head": parent_spec["model"]["n_head"],
@@ -488,8 +515,8 @@ def _compute_head_summary(att_4d: np.ndarray) -> list[list[dict[str, float]]]:
 
 def _run_char_snapshot_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, t0: float) -> None:
     import torch  # noqa: PLC0415
-    import torch.nn as nn  # noqa: PLC0415
     import torch.nn.functional as F  # noqa: PLC0415
+    from .char_model import CharTransformer
 
     mdl_info = spec["model"]
     cfg = spec["config"]
@@ -497,23 +524,27 @@ def _run_char_snapshot_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, 
 
     parent_dir = run_dir.parent / mdl_info["snapshot_run_id"]
     if not parent_dir.is_dir() and mdl_info.get("snapshot_path"):
-        parent_dir = Path(mdl_info["snapshot_path"]).parent.parent
+        frozen = Path(mdl_info["snapshot_path"])
+        parent_dir = frozen.parents[2] if frozen.parent.name == "checkpoints" else frozen.parents[1]
     parent_spec = read_json(parent_dir / "spec.json")
     if not parent_spec:
         raise FileNotFoundError(f"找不到训练运行配置：{parent_dir / 'spec.json'}")
 
-    if parent_spec["input"]["dataset_id"] == "custom" and (parent_dir / "corpus.txt").exists():
-        corpus = load_corpus("custom", file_path=str(parent_dir / "corpus.txt"))
-    else:
-        corpus = load_corpus(parent_spec["input"]["dataset_id"])
-
+    if (parent_spec.get("id") != mdl_info["snapshot_run_id"]
+            or (parent_spec.get("source"), parent_spec.get("kind")) != ("pytorch", "training")
+            or parent_spec["input"]["sha256"] != mdl_info["dataset_sha256"]):
+        raise ValueError("父训练运行与冻结的快照来源不一致")
     snap_path = parent_dir / "artifacts" / f"snap_{mdl_info['snapshot_tag']}.pt"
-    if not snap_path.is_file():
-        snap_path = Path(mdl_info["snapshot_path"])
+    if Path(mdl_info["snapshot_path"]).parent.name == "checkpoints":
+        snap_path = parent_dir / "artifacts" / "checkpoints" / f"step-{mdl_info['snapshot_step']}.pt"
+    if not snap_path.resolve().is_relative_to(parent_dir.resolve()):
+        raise ValueError("权重路径超出所选训练运行目录")
 
     t_load0 = time.perf_counter()
-    ckpt = torch.load(snap_path, map_location="cpu", weights_only=False)
-    chars = list(ckpt.get("chars") or sorted(set(corpus["text"])))
+    ckpt = load_weights(snap_path, parent_spec, fingerprint=mdl_info["fingerprint"])
+    if "snapshot_step" in mdl_info and ckpt["step"] != mdl_info["snapshot_step"]:
+        raise ValueError("权重步数与冻结的快照来源不一致")
+    chars = ckpt.get("chars") or sorted(set(training_corpus(parent_dir, parent_spec)["text"]))
     stoi = {ch: i for i, ch in enumerate(chars)}
     itos = {i: ch for i, ch in enumerate(chars)}
 
@@ -529,75 +560,8 @@ def _run_char_snapshot_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, 
     n_layer = int(p_mdl["n_layer"])
     n_head = int(p_mdl["n_head"])
 
-    class ProbeAttn(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.head_dim = d_model // n_head
-            self.qkv = nn.Linear(d_model, 3 * d_model)
-            self.proj = nn.Linear(d_model, d_model)
-            self.register_buffer(
-                "mask",
-                torch.tril(torch.ones(block_size, block_size)).view(1, 1, block_size, block_size),
-            )
-            self.last_att: torch.Tensor | None = None
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            B, T, C = x.shape
-            qkv = self.qkv(x).view(B, T, 3, n_head, self.head_dim).permute(2, 0, 3, 1, 4)
-            q, k, v = qkv[0], qkv[1], qkv[2]
-            att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
-            att = att.masked_fill(self.mask[:, :, :T, :T] == 0, float("-inf"))
-            att = F.softmax(att, dim=-1)
-            self.last_att = att.detach()
-            y = (att @ v).transpose(1, 2).contiguous().view(B, T, C)
-            return self.proj(y)
-
-    class ProbeBlock(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.ln1 = nn.LayerNorm(d_model)
-            self.attn = ProbeAttn()
-            self.ln2 = nn.LayerNorm(d_model)
-            self.mlp = nn.Sequential(
-                nn.Linear(d_model, 4 * d_model),
-                nn.GELU(),
-                nn.Linear(4 * d_model, d_model),
-                nn.Dropout(0.0),
-            )
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            x = x + self.attn(self.ln1(x))
-            x = x + self.mlp(self.ln2(x))
-            return x
-
-    class ProbeCharTF(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.tok_emb = nn.Embedding(len(chars), d_model)
-            self.pos_emb = nn.Embedding(block_size, d_model)
-            self.blocks = nn.ModuleList([ProbeBlock() for _ in range(n_layer)])
-            self.ln_f = nn.LayerNorm(d_model)
-            self.head = nn.Linear(d_model, len(chars), bias=False)
-
-        def forward_with_states(self, idx: torch.Tensor):
-            B, T = idx.shape
-            pos = torch.arange(0, T, device=idx.device)
-            h = self.tok_emb(idx) + self.pos_emb(pos)
-            states = [h.detach()]
-            for blk in self.blocks:
-                h = blk(h)
-                states.append(h.detach())
-            logits = self.head(self.ln_f(h))
-            atts = [blk.attn.last_att for blk in self.blocks]
-            return logits, states, atts
-
-    model = ProbeCharTF().to(device)
-    state_float = {k: v.float() for k, v in ckpt["state_dict"].items()}
-    for i in range(n_layer):
-        mk = f"blocks.{i}.attn.mask"
-        if mk not in state_float:
-            state_float[mk] = model.blocks[i].attn.mask
-    model.load_state_dict(state_float, strict=True)
+    model = CharTransformer.from_spec(parent_spec).to(device)
+    model.restore_weights(ckpt["state_dict"])
     model.eval()
     load_s = time.perf_counter() - t_load0
     params_count = sum(p.numel() for p in model.parameters())
@@ -634,7 +598,7 @@ def _run_char_snapshot_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, 
             if (run_dir / "cancel.flag").exists():
                 raise RuntimeError("用户已取消推理探针运行")
             x = torch.tensor([cur_ids[-block_size:]], dtype=torch.long, device=device)
-            logits, _, _ = model.forward_with_states(x)
+            logits, _ = model(x)
             last_logits = logits[0, -1, :].float()
             probs = F.softmax(last_logits, dim=-1)
             top_p, top_i = torch.topk(probs, k=min(8, len(chars)))

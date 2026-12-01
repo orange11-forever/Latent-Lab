@@ -1,13 +1,16 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { InferenceRunForm } from "./InferenceRunForm";
 import type {
   CharSnapshotItem,
   ExperimentMode,
+  LearningRateSchedule,
   LocalModelValidation,
   ProbeConfig,
   ProbePreset,
   Question,
   RunRecord,
+  RunSource,
   StartProbeRunRequest,
   SystemStatus,
 } from "../types";
@@ -173,14 +176,14 @@ export function NewQuestionModal({
 
 function resolveInitialTab(
   cloneFrom?: RunRecord | null,
-  defaultSource?: "ollama" | "pytorch" | ExperimentMode
+  defaultSource?: RunSource | ExperimentMode
 ): ExperimentMode {
   if (cloneFrom) {
-    if (cloneFrom.spec.source === "ollama") return "ollama";
+    if (cloneFrom.spec.source !== "pytorch") return "ollama";
     if (cloneFrom.spec.kind === "inference") return "pytorch-probe";
     return "pytorch-train";
   }
-  if (defaultSource === "ollama") return "ollama";
+  if (defaultSource === "ollama" || defaultSource === "openai_compatible") return "ollama";
   if (defaultSource === "pytorch-probe") return "pytorch-probe";
   if (defaultSource === "pytorch-train" || defaultSource === "pytorch") {
     return "pytorch-train";
@@ -201,7 +204,7 @@ export function NewRunModal({
   system: SystemStatus | null;
   questions: Question[];
   defaultQuestionId?: string | null;
-  defaultSource?: "ollama" | "pytorch" | ExperimentMode;
+  defaultSource?: RunSource | ExperimentMode;
   defaultModel?: string;
   cloneFrom?: RunRecord | null;
   onClose: () => void;
@@ -215,53 +218,17 @@ export function NewRunModal({
   );
   const [label, setLabel] = useState<string>("");
 
-  const isCloningOllama = cloneFrom?.spec.source === "ollama";
   const isCloningProbe =
     cloneFrom?.spec.source === "pytorch" && cloneFrom?.spec.kind === "inference";
   const isCloningTrain =
     cloneFrom?.spec.source === "pytorch" && cloneFrom?.spec.kind === "training";
 
-  // ==================== 1. Ollama 推理状态 ====================
-  const models = system?.ollama.models || [];
-  const fallbackModel =
-    (isCloningOllama ? cloneFrom?.spec.model?.name : "") ||
-    defaultModel ||
-    models.find((m) => m.name.includes("qwen3:4b"))?.name ||
-    models.find((m) => m.name.includes("qwen"))?.name ||
-    models[0]?.name ||
-    "qwen3:4b";
-
-  const [ollamaModel, setOllamaModel] = useState<string>(fallbackModel);
-  const [prompt, setOllamaPrompt] = useState<string>(
-    isCloningOllama ? cloneFrom?.spec.input?.prompt || "" : SHORT_PROMPT_SAMPLE
-  );
-  const [systemPrompt, setSystemPrompt] = useState<string>(
-    isCloningOllama ? cloneFrom?.spec.input?.system || "" : ""
-  );
-  const [temperature, setTemperature] = useState<string>(
-    String(isCloningOllama ? cloneFrom?.spec.config?.options?.temperature ?? 0.7 : 0.7)
-  );
-  const [numPredict, setNumPredict] = useState<string>(
-    String(isCloningOllama ? cloneFrom?.spec.config?.options?.num_predict ?? 256 : 256)
-  );
-  const [numCtx, setNumCtx] = useState<string>(
-    String(isCloningOllama ? cloneFrom?.spec.config?.options?.num_ctx ?? 8192 : 8192)
-  );
-  const [ollamaSeed, setOllamaSeed] = useState<string>(
-    String(isCloningOllama ? cloneFrom?.spec.config?.options?.seed ?? 42 : 42)
-  );
-  const [thinkMode, setThinkMode] = useState<string>(
-    isCloningOllama && cloneFrom?.spec.config?.think === true
-      ? "true"
-      : isCloningOllama && cloneFrom?.spec.config?.think === false
-      ? "false"
-      : "false"
-  );
 
   // ==================== 2. PyTorch 内部探针状态 ====================
   const initProbeModelSource = (
     isCloningProbe
-      ? cloneFrom?.spec.model?.model_source ||
+      ? cloneFrom?.spec.model?.source_type ||
+        cloneFrom?.spec.model?.model_source ||
         cloneFrom?.spec.config?.model_source ||
         "hf_hub"
       : "hf_hub"
@@ -376,7 +343,7 @@ export function NewRunModal({
         if (!alive) return;
         setProbeConfig(cfg);
         setHfEndpoint((prev) => prev || cfg.hf_endpoint || "https://hf-mirror.com");
-        setProbeCacheDir((prev) => prev || cfg.cache_dir || "");
+        if (!isCloningProbe) setProbeCacheDir((prev) => prev || cfg.cache_dir || "");
       })
       .catch(() => {
         if (!alive) return;
@@ -413,6 +380,9 @@ export function NewRunModal({
   const [lr, setLr] = useState<string>(
     String(isCloningTrain ? cloneFrom?.spec.config?.lr ?? 0.001 : 0.001)
   );
+  const [lrSchedule, setLrSchedule] = useState<LearningRateSchedule>(
+    isCloningTrain ? cloneFrom?.spec.config.lr_schedule ?? "constant" : "constant"
+  );
   const [steps, setSteps] = useState<string>(
     String(isCloningTrain ? cloneFrom?.spec.config?.steps ?? 600 : 600)
   );
@@ -441,6 +411,7 @@ export function NewRunModal({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
+  const [checkingBackend, setCheckingBackend] = useState(true);
   const presets =
     probeConfig?.presets && probeConfig.presets.length > 0
       ? probeConfig.presets
@@ -486,31 +457,22 @@ export function NewRunModal({
     }
   }
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
+  async function launch(start: () => Promise<RunRecord>) {
     setBusy(true);
     setErr("");
     try {
-      if (tab === "ollama") {
-        const options: Record<string, any> = {
-          temperature: Number(temperature),
-          num_predict: Number(numPredict),
-          num_ctx: Number(numCtx),
-          seed: Number(ollamaSeed),
-        };
-        const think =
-          thinkMode === "true" ? true : thinkMode === "false" ? false : undefined;
-        const run = await api.startOllamaRun({
-          model: ollamaModel,
-          prompt,
-          system: systemPrompt || undefined,
-          options,
-          think,
-          question_id: questionId || undefined,
-          label: label.trim() || undefined,
-        });
-        onStarted(run);
-      } else if (tab === "pytorch-probe") {
+      onStarted(await start());
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function submit(e: React.FormEvent) {
+    e.preventDefault();
+    launch(async () => {
+      if (tab === "pytorch-probe") {
         if (!probePrompt.trim()) {
           throw new Error("请输入探针提示词");
         }
@@ -523,6 +485,7 @@ export function NewRunModal({
           max_seq_len: Number(probeMaxSeqLen),
           temperature: Number(probeTemperature),
           dtype: probeDtype,
+          device: isCloningProbe ? cloneFrom?.spec.environment?.device : undefined,
           seed: Number(probeSeed),
           question_id: questionId || null,
           label: label.trim() || undefined,
@@ -534,7 +497,7 @@ export function NewRunModal({
           body.model_ref = hfModelRef.trim();
           if (hfEndpoint.trim()) body.hf_endpoint = hfEndpoint.trim();
           if (hfRevision.trim()) body.revision = hfRevision.trim();
-          if (probeCacheDir.trim()) body.cache_dir = probeCacheDir.trim();
+          if (probeCacheDir.trim() || isCloningProbe) body.cache_dir = probeCacheDir.trim();
         } else if (probeModelSource === "local_dir") {
           if (!localModelPath.trim()) {
             throw new Error("请填写本机权重目录路径");
@@ -547,14 +510,23 @@ export function NewRunModal({
           const [sRunId, sTag] = selectedSnapshotKey.split("::");
           body.snapshot_run_id = sRunId;
           body.snapshot_tag = sTag;
+          const frozen = isCloningProbe && initProbeModelSource === "char_snapshot" ? cloneFrom?.spec.model : undefined;
+          if (frozen && frozen.snapshot_run_id === sRunId && frozen.snapshot_tag === sTag) {
+            body.snapshot_step = frozen.snapshot_step;
+            body.snapshot_fingerprint = frozen.fingerprint;
+          }
         }
-        const run = await api.startProbeRun(body);
-        onStarted(run);
+        return api.startProbeRun(body);
       } else {
-        const run = await api.startTrainRun({
+        const original = isCloningTrain ? cloneFrom?.spec : undefined;
+        return api.startTrainRun({
           dataset_id: datasetId,
-          custom_text: datasetId === "custom" ? customText : undefined,
+          custom_text: datasetId === "custom" && customText ? customText : undefined,
+          corpus_run_id: datasetId === "custom" && !customText && original?.input.dataset_id === "custom"
+            ? original.id : undefined,
           lr: Number(lr),
+          lr_schedule: lrSchedule,
+          batch_sampler: original ? original.config.batch_sampler ?? "legacy_v02" : undefined,
           steps: Number(steps),
           batch_size: Number(batchSize),
           block_size: Number(blockSize),
@@ -563,16 +535,17 @@ export function NewRunModal({
           d_model: Number(dModel),
           grad_clip: Number(gradClip),
           seed: Number(seed),
+          dropout: original?.model.dropout,
+          weight_decay: original?.config.weight_decay,
+          device: original?.environment.device,
+          log_every: original?.capture.log_every,
+          val_every: original?.capture.val_every,
+          param_every: original?.capture.param_every,
           question_id: questionId || undefined,
           label: label.trim() || undefined,
         });
-        onStarted(run);
       }
-    } catch (ex: any) {
-      setErr(ex.message || String(ex));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   const labelPlaceholder =
@@ -601,7 +574,7 @@ export function NewRunModal({
               className={tab === "ollama" ? "on-o" : ""}
               onClick={() => setTab("ollama")}
             >
-              🟦 Ollama 推理耗时观察
+              外部推理测量
             </button>
             <button
               type="button"
@@ -623,163 +596,47 @@ export function NewRunModal({
             当前克隆模式：
             <b>
               {tab === "ollama"
-                ? "🟦 Ollama 推理耗时观察"
+                ? "外部推理测量"
                 : tab === "pytorch-probe"
                 ? "🟧 PyTorch 内部探针（注意力与激活）"
                 : "🟧 PyTorch 小型训练实验"}
             </b>
-            （已完整复制 {cloneFrom.spec.id} 的参数，请只修改你要检验的唯一变量）
+            （沿用 {cloneFrom.spec.id} 的配置）
           </div>
         )}
 
-        <form onSubmit={submit}>
-          <div className="grid g2">
-            <div className="field">
-              <label>挂在哪个问题下（推荐关联以便对照）</label>
-              <select value={questionId} onChange={(e) => setQuestionId(e.target.value)}>
-                <option value="">（暂不关联问题）</option>
-                {questions.map((q) => (
-                  <option key={q.id} value={q.id}>
-                    {q.id} · {q.title}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="field">
-              <label>本次运行标签（留空将自动生成）</label>
-              <input
-                value={label}
-                onChange={(e) => setLabel(e.target.value)}
-                placeholder={labelPlaceholder}
-              />
-            </div>
+        <div className="grid g2">
+          <div className="field">
+            <label>挂在哪个问题下（推荐关联以便对照）</label>
+            <select value={questionId} onChange={(e) => setQuestionId(e.target.value)}>
+              <option value="">（暂不关联问题）</option>
+              {questions.map((q) => (
+                <option key={q.id} value={q.id}>
+                  {q.id} · {q.title}
+                </option>
+              ))}
+            </select>
           </div>
+          <div className="field">
+            <label>本次运行标签（留空将自动生成）</label>
+            <input
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              placeholder={labelPlaceholder}
+            />
+          </div>
+        </div>
 
-          {tab === "ollama" && (
-            <>
-              {!system?.ollama.connected && (
-                <div className="note warn" style={{ marginBottom: 10 }}>
-                  当前未连接到本机 Ollama 服务（{system?.ollama.url || "127.0.0.1:11434"}
-                  ）。请先点击顶栏「一键启动」或打开 Ollama 应用。
-                </div>
-              )}
-              <div className="grid g2">
-                <div className="field">
-                  <label>Ollama 模型</label>
-                  {models.length > 0 ? (
-                    <select
-                      value={ollamaModel}
-                      onChange={(e) => setOllamaModel(e.target.value)}
-                    >
-                      {models.map((m) => (
-                        <option key={m.name} value={m.name}>
-                          {m.name}
-                          {m.details?.parameter_size ? ` (${m.details.parameter_size})` : ""}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      value={ollamaModel}
-                      onChange={(e) => setOllamaModel(e.target.value)}
-                      placeholder="例如 qwen3:4b 或 qwen3.5"
-                    />
-                  )}
-                </div>
-                <div className="field">
-                  <label>思考模式 (Qwen3 think 参数)</label>
-                  <select value={thinkMode} onChange={(e) => setThinkMode(e.target.value)}>
-                    <option value="false">
-                      关闭思考（直接输出回答，便于纯粹比较输入/输出耗时）
-                    </option>
-                    <option value="true">开启思考（同时采集 thinking 与 response）</option>
-                    <option value="default">跟随模型默认</option>
-                  </select>
-                </div>
-              </div>
 
-              <div className="field">
-                <label style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span>提示词（当前 {prompt.length} 字符）</span>
-                  <span style={{ display: "flex", gap: 8 }}>
-                    <a
-                      href="#short"
-                      style={{ color: "var(--ollama)" }}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        setOllamaPrompt(SHORT_PROMPT_SAMPLE);
-                        setLabel("短文输入");
-                      }}
-                    >
-                      填入短文示例
-                    </a>
-                    <a
-                      href="#long"
-                      style={{ color: "var(--ollama)" }}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        setOllamaPrompt(LONG_PROMPT_SAMPLE);
-                        setLabel("长文输入");
-                      }}
-                    >
-                      填入长文示例（约 2600 字）
-                    </a>
-                  </span>
-                </label>
-                <textarea
-                  rows={5}
-                  value={prompt}
-                  onChange={(e) => setOllamaPrompt(e.target.value)}
-                  required
-                />
-              </div>
+        <InferenceRunForm active={tab === "ollama"}
+          cloneFrom={cloneFrom?.spec.source === "pytorch" ? undefined : cloneFrom}
+          defaultBackend={defaultSource === "openai_compatible" ? "openai_compatible" : "ollama"}
+          initialOllama={system?.ollama} defaultModel={defaultModel}
+          samples={{ short: SHORT_PROMPT_SAMPLE, long: LONG_PROMPT_SAMPLE }}
+          onExample={setLabel} questionId={questionId} label={label} launch={launch}
+          onChecking={setCheckingBackend} />
 
-              <div className="grid" style={{ gridTemplateColumns: "repeat(4, 1fr)" }}>
-                <div className="field">
-                  <label>温度 (temperature)</label>
-                  <input
-                    type="number"
-                    step="0.05"
-                    value={temperature}
-                    onChange={(e) => setTemperature(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label>最大输出 token</label>
-                  <input
-                    type="number"
-                    value={numPredict}
-                    onChange={(e) => setNumPredict(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label>上下文窗口 (num_ctx)</label>
-                  <input
-                    type="number"
-                    value={numCtx}
-                    onChange={(e) => setNumCtx(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label>随机种子 (seed)</label>
-                  <input
-                    type="number"
-                    value={ollamaSeed}
-                    onChange={(e) => setOllamaSeed(e.target.value)}
-                  />
-                </div>
-              </div>
-              <div className="field">
-                <label>系统提示词（可选）</label>
-                <input
-                  value={systemPrompt}
-                  onChange={(e) => setSystemPrompt(e.target.value)}
-                  placeholder="留空则不传 system 字段"
-                />
-              </div>
-            </>
-          )}
-
+        <form id="new-pytorch-run" onSubmit={submit} hidden={tab === "ollama"}>
           {tab === "pytorch-probe" && (
             <>
               {!system?.pytorch.available && (
@@ -1027,13 +884,14 @@ export function NewRunModal({
                     </div>
                   ) : (
                     <div className="field" style={{ marginBottom: 0 }}>
-                      <label>
-                        选择工作台自训练模型快照（离线 1 秒加载，可对比训练前 snap_init 与收敛后 snap_best 的注意力演化！）
-                      </label>
-                      <select
+                      <label htmlFor="probe-snapshot">自训练模型快照</label>
+                      <select id="probe-snapshot"
                         value={selectedSnapshotKey}
                         onChange={(e) => setSelectedSnapshotKey(e.target.value)}
                       >
+                        {selectedSnapshotKey && !charSnapshots.some(
+                          (s) => `${s.run_id}::${s.snapshot_tag}` === selectedSnapshotKey
+                        ) && <option value={selectedSnapshotKey}>{selectedSnapshotKey}（当前列表中缺失）</option>}
                         {charSnapshots.map((s) => {
                           const k = `${s.run_id}::${s.snapshot_tag}`;
                           return (
@@ -1182,7 +1040,7 @@ export function NewRunModal({
                   {system?.pytorch.error || "PyTorch 尚未就绪"}
                 </div>
               )}
-              <div className="grid g2">
+              <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))" }}>
                 <div className="field">
                   <label>训练语料</label>
                   <select value={datasetId} onChange={(e) => setDatasetId(e.target.value)}>
@@ -1227,12 +1085,25 @@ export function NewRunModal({
                     required
                   />
                 </div>
+                <div className="field">
+                  <label htmlFor="train-lr-schedule">学习率调度 (lr_schedule)</label>
+                  <select id="train-lr-schedule" value={lrSchedule}
+                    onChange={(event) => setLrSchedule(event.target.value as LearningRateSchedule)}>
+                    <option value="constant">恒定学习率</option>
+                    <option value="linear">线性衰减</option>
+                    <option value="cosine">余弦衰减</option>
+                  </select>
+                </div>
               </div>
 
               {datasetId === "custom" && (
                 <div className="field">
-                  <label>自定义训练文本（至少 256 个字符）</label>
+                  <label htmlFor="train-corpus">
+                    {isCloningTrain && cloneFrom?.spec.input.dataset_id === "custom"
+                      ? `沿用 ${cloneFrom.spec.id} 的语料，可粘贴新文本替换` : "自定义训练文本（至少 256 个字符）"}
+                  </label>
                   <textarea
+                    id="train-corpus"
                     rows={4}
                     value={customText}
                     onChange={(e) => setCustomText(e.target.value)}
@@ -1313,21 +1184,21 @@ export function NewRunModal({
               </div>
             </>
           )}
-
-          {err && (
-            <div className="note bad" style={{ marginBottom: 10 }}>
-              {err}
-            </div>
-          )}
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <button type="button" className="btn" onClick={onClose}>
-              取消
-            </button>
-            <button type="submit" className="btn primary" disabled={busy}>
-              {busy ? "启动中…" : "开始运行"}
-            </button>
-          </div>
         </form>
+        {err && (
+          <div className="note bad" style={{ marginBottom: 10 }}>
+            {err}
+          </div>
+        )}
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+          <button type="button" className="btn" onClick={onClose}>
+            取消
+          </button>
+          <button type="submit" form={tab === "ollama" ? "new-inference-run" : "new-pytorch-run"}
+            className="btn primary" disabled={busy || (tab === "ollama" && checkingBackend)}>
+            {busy ? "启动中…" : "开始运行"}
+          </button>
+        </div>
       </div>
     </div>
   );

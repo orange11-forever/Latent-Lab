@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .checkpoints import MAX_INTERMEDIATE, replay_input, replay_steps, retire_weights, save_weights, training_corpus
 from .corpus import PRESETS, load_corpus
 from .store import TERMINAL, RunWriter, read_json, write_json
 
@@ -27,7 +29,11 @@ def torch_status() -> dict[str, Any]:
     except Exception as e:  # noqa: BLE001
         return {"available": False, "error": f"PyTorch 不可用：{e}"}
 
-    cuda = bool(torch.cuda.is_available())
+    try:
+        props = torch.cuda.get_device_properties(0) if torch.cuda.is_available() and torch.cuda.device_count() else None
+    except Exception:  # A CUDA runtime can be installed with no accessible device.
+        props = None
+    cuda = props is not None
     info: dict[str, Any] = {
         "available": True,
         "torch_version": torch.__version__,
@@ -37,15 +43,21 @@ def torch_status() -> dict[str, Any]:
         "datasets": [{"id": k, **v} for k, v in PRESETS.items()],
     }
     if cuda:
+        info["gpu_name"] = props.name
         try:
-            props = torch.cuda.get_device_properties(0)
             free_b, total_b = torch.cuda.mem_get_info(0)
-            info["gpu_name"] = props.name
             info["vram_total_gb"] = round(total_b / (1024**3), 2)
             info["vram_used_gb"] = round((total_b - free_b) / (1024**3), 2)
         except Exception:  # noqa: BLE001
-            info["gpu_name"] = torch.cuda.get_device_name(0)
+            info["vram_total_gb"] = round(props.total_memory / (1024**3), 2)
     return info
+
+
+def _training_split(token_count: int) -> int:
+    train_length = token_count * 9 // 10
+    if min(train_length, token_count - train_length) < 2:
+        raise ValueError("语料过短，训练集与验证集各自至少需要两个字符构成预测样本")
+    return train_length
 
 
 def build_training_spec(req: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
@@ -55,7 +67,11 @@ def build_training_spec(req: dict[str, Any]) -> tuple[dict[str, Any], str | None
         raise RuntimeError(st.get("error", "PyTorch 未安装"))
 
     dataset_id = req.get("dataset_id") or "classical_cn"
-    corpus = load_corpus(dataset_id, custom_text=req.get("custom_text"), file_path=req.get("file_path"))
+    custom_text = req.get("custom_text")
+    if custom_text is not None:
+        custom_text = custom_text.replace("\r\n", "\n").replace("\r", "\n")
+    corpus = load_corpus(dataset_id, custom_text=custom_text, file_path=req.get("file_path"))
+    _training_split(corpus["chars"])
 
     n_layer = int(req.get("n_layer", 4))
     n_head = int(req.get("n_head", 4))
@@ -65,11 +81,21 @@ def build_training_spec(req: dict[str, Any]) -> tuple[dict[str, Any], str | None
         raise ValueError(f"d_model ({d_model}) 必须能被 n_head ({n_head}) 整除")
 
     lr = float(req.get("lr", 1e-3))
+    lr_schedule = req.get("lr_schedule", "constant")
+    if lr_schedule not in ("constant", "linear", "cosine"):
+        raise ValueError("lr_schedule 只能为 constant、linear 或 cosine")
+    batch_sampler = req.get("batch_sampler", "all_windows")
+    if batch_sampler not in ("all_windows", "legacy_v02"):
+        raise ValueError("未知训练窗口采样方式")
     batch_size = int(req.get("batch_size", 64))
     block_size = int(req.get("block_size", 128))
     steps = int(req.get("steps", 600))
+    if steps < 1 or block_size < 1:
+        raise ValueError("训练步数与序列长度必须为正数")
     weight_decay = float(req.get("weight_decay", 0.01))
     grad_clip = float(req.get("grad_clip", 0.0))
+    if not all(math.isfinite(value) for value in (lr, weight_decay, grad_clip, dropout)):
+        raise ValueError("学习率、权重衰减、梯度裁剪及 Dropout 必须为有限数值")
     seed = int(req.get("seed", 42))
 
     log_every = max(1, int(req.get("log_every", max(1, steps // 120))))
@@ -100,6 +126,8 @@ def build_training_spec(req: dict[str, Any]) -> tuple[dict[str, Any], str | None
         },
         "config": {
             "lr": lr,
+            "lr_schedule": lr_schedule,
+            "batch_sampler": batch_sampler,
             "batch_size": batch_size,
             "block_size": block_size,
             "steps": steps,
@@ -115,8 +143,13 @@ def build_training_spec(req: dict[str, Any]) -> tuple[dict[str, Any], str | None
             "log_every": log_every,
             "val_every": val_every,
             "param_every": param_every,
-            "metrics": ["loss", "val_loss", "grad_norm", "layer_grad_norms", "param_update_norm", "param_dist_from_init"],
-            "snapshots": ["init", "best", "diverged", "final"],
+            "metrics": ["loss", "val_loss", "lr", "grad_norm", "layer_grad_norms", "param_update_norm", "param_dist_from_init"],
+            "snapshots": ["init", "checkpoint", "best", "diverged", "final"],
+            "replay": {
+                **replay_input(corpus["text"], block_size),
+                "max_intermediate": MAX_INTERMEDIATE,
+                "steps": sorted(replay_steps(steps, val_every)),
+            },
         },
         "environment": {
             "runtime": "PyTorch",
@@ -142,7 +175,7 @@ class TrainingManager:
     def start(self, run_dir: Path, spec: dict[str, Any], custom_text: str | None = None) -> None:
         run_dir = Path(run_dir)
         if custom_text is not None:
-            (run_dir / "corpus.txt").write_text(custom_text, encoding="utf-8")
+            (run_dir / "corpus.txt").write_bytes(custom_text.encode("utf-8"))
         log_fp = open(run_dir / "stdout.log", "a", encoding="utf-8")
         proc = subprocess.Popen(
             [sys.executable, "-m", "latentlab.trainer", str(run_dir)],
@@ -194,10 +227,27 @@ class TrainingManager:
 
 # ==================== 子进程内部训练逻辑 ====================
 
+def _step_lr(base: float, schedule: str, step: int, steps: int) -> float:
+    if not math.isfinite(base):
+        raise ValueError("学习率必须为有限数值")
+    if schedule == "constant" or steps == 1:
+        return base
+    progress = (step - 1) / (steps - 1)
+    if schedule == "linear":
+        return base * (1 - progress)
+    if schedule == "cosine":
+        return base * ((1 + math.cos(math.pi * progress)) / 2)
+    raise ValueError(f"未知 lr_schedule：{schedule}")
+
+
+def _metric(value: float, digits: int) -> float | None:
+    return round(value, digits) if math.isfinite(value) else None
+
+
 def _run_subprocess(run_dir: Path) -> int:
     import torch  # noqa: PLC0415
-    import torch.nn as nn  # noqa: PLC0415
     import torch.nn.functional as F  # noqa: PLC0415
+    from .char_model import CharTransformer
 
     w = RunWriter(run_dir)
     spec = read_json(run_dir / "spec.json")
@@ -207,101 +257,23 @@ def _run_subprocess(run_dir: Path) -> int:
         return 1
 
     t0 = time.perf_counter()
-
-    class CausalSelfAttention(nn.Module):
-        def __init__(self, d_model: int, n_head: int, block_size: int, dropout: float):
-            super().__init__()
-            self.n_head = n_head
-            self.head_dim = d_model // n_head
-            self.qkv = nn.Linear(d_model, 3 * d_model)
-            self.proj = nn.Linear(d_model, d_model)
-            self.drop = nn.Dropout(dropout)
-            self.register_buffer("mask", torch.tril(torch.ones(block_size, block_size)).view(1, 1, block_size, block_size))
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            B, T, C = x.shape
-            qkv = self.qkv(x).view(B, T, 3, self.n_head, self.head_dim).permute(2, 0, 3, 1, 4)
-            q, k, v = qkv[0], qkv[1], qkv[2]
-            att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
-            att = att.masked_fill(self.mask[:, :, :T, :T] == 0, float("-inf"))
-            att = F.softmax(att, dim=-1)
-            att = self.drop(att)
-            y = (att @ v).transpose(1, 2).contiguous().view(B, T, C)
-            return self.drop(self.proj(y))
-
-    class Block(nn.Module):
-        def __init__(self, d_model: int, n_head: int, block_size: int, dropout: float):
-            super().__init__()
-            self.ln1 = nn.LayerNorm(d_model)
-            self.attn = CausalSelfAttention(d_model, n_head, block_size, dropout)
-            self.ln2 = nn.LayerNorm(d_model)
-            self.mlp = nn.Sequential(
-                nn.Linear(d_model, 4 * d_model),
-                nn.GELU(),
-                nn.Linear(4 * d_model, d_model),
-                nn.Dropout(dropout),
-            )
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            x = x + self.attn(self.ln1(x))
-            x = x + self.mlp(self.ln2(x))
-            return x
-
-    class CharTransformer(nn.Module):
-        def __init__(self, vocab_size: int, d_model: int, n_layer: int, n_head: int, block_size: int, dropout: float):
-            super().__init__()
-            self.block_size = block_size
-            self.tok_emb = nn.Embedding(vocab_size, d_model)
-            self.pos_emb = nn.Embedding(block_size, d_model)
-            self.drop = nn.Dropout(dropout)
-            self.blocks = nn.ModuleList([Block(d_model, n_head, block_size, dropout) for _ in range(n_layer)])
-            self.ln_f = nn.LayerNorm(d_model)
-            self.head = nn.Linear(d_model, vocab_size, bias=False)
-
-        def forward(self, idx: torch.Tensor, targets: torch.Tensor | None = None):
-            B, T = idx.shape
-            pos = torch.arange(0, T, device=idx.device)
-            x = self.drop(self.tok_emb(idx) + self.pos_emb(pos))
-            for blk in self.blocks:
-                x = blk(x)
-            logits = self.head(self.ln_f(x))
-            loss = None
-            if targets is not None:
-                loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
-            return logits, loss
-
-        def layer_groups(self) -> list[tuple[str, list[nn.Parameter]]]:
-            groups: list[tuple[str, list[nn.Parameter]]] = [
-                ("embed", list(self.tok_emb.parameters()) + list(self.pos_emb.parameters()))
-            ]
-            for i, blk in enumerate(self.blocks):
-                groups.append((f"L{i}.attn", list(blk.ln1.parameters()) + list(blk.attn.parameters())))
-                groups.append((f"L{i}.mlp", list(blk.ln2.parameters()) + list(blk.mlp.parameters())))
-            groups.append(("head", list(self.ln_f.parameters()) + list(self.head.parameters())))
-            return groups
+    completed_steps = 0
 
     try:
         w.status("running")
-        inp = spec["input"]
         cfg = spec["config"]
-        mdl = spec["model"]
         cap = spec["capture"]
 
-        if inp["dataset_id"] == "custom" and (run_dir / "corpus.txt").exists():
-            corpus = load_corpus("custom", file_path=str(run_dir / "corpus.txt"))
-        else:
-            corpus = load_corpus(inp["dataset_id"])
-
-        text = corpus["text"]
+        text = training_corpus(run_dir, spec)["text"]
         chars = sorted(set(text))
         stoi = {ch: i for i, ch in enumerate(chars)}
         itos = {i: ch for i, ch in enumerate(chars)}
         data = torch.tensor([stoi[c] for c in text], dtype=torch.long)
-        split = int(len(data) * 0.9)
+        split = _training_split(len(data))
         train_data, val_data = data[:split], data[split:]
 
         device_str = spec["environment"].get("device") or "cpu"
-        if device_str == "cuda" and not torch.cuda.is_available():
+        if device_str == "cuda" and not torch_status()["cuda_available"]:
             device_str = "cpu"
         device = torch.device(device_str)
 
@@ -312,14 +284,7 @@ def _run_subprocess(run_dir: Path) -> int:
 
         block_size = int(cfg["block_size"])
         batch_size = int(cfg["batch_size"])
-        model = CharTransformer(
-            vocab_size=len(chars),
-            d_model=int(mdl["d_model"]),
-            n_layer=int(mdl["n_layer"]),
-            n_head=int(mdl["n_head"]),
-            block_size=block_size,
-            dropout=float(mdl["dropout"]),
-        ).to(device)
+        model = CharTransformer.from_spec(spec).to(device)
 
         groups = model.layer_groups()
         group_names = [g[0] for g in groups]
@@ -330,10 +295,14 @@ def _run_subprocess(run_dir: Path) -> int:
         val_gen = torch.Generator(device="cpu").manual_seed(seed + 20011)
 
         def get_batch(source_data: torch.Tensor, gen: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
-            max_start = max(1, len(source_data) - block_size - 1)
-            ix = torch.randint(0, max_start, (batch_size,), generator=gen)
-            x = torch.stack([source_data[i : i + block_size] for i in ix]).to(device)
-            y = torch.stack([source_data[i + 1 : i + block_size + 1] for i in ix]).to(device)
+            length = min(block_size, len(source_data) - 1)
+            starts = len(source_data) - length
+            if cfg.get("batch_sampler", "legacy_v02") == "legacy_v02":
+                # v0.2 omitted the last valid window. Preserve the seeded sequence on clone.
+                starts = max(1, starts - 1)
+            ix = torch.randint(0, starts, (batch_size,), generator=gen)
+            x = torch.stack([source_data[i : i + length] for i in ix]).to(device)
+            y = torch.stack([source_data[i + 1 : i + length + 1] for i in ix]).to(device)
             return x, y
 
         @torch.no_grad()
@@ -362,43 +331,72 @@ def _run_subprocess(run_dir: Path) -> int:
             model.train()
             return mean_val, sample_txt
 
-        def layer_weight_stats() -> dict[str, dict[str, float]]:
-            stats: dict[str, dict[str, float]] = {}
+        def layer_weight_stats() -> dict[str, dict[str, float | None]]:
+            stats: dict[str, dict[str, float | None]] = {}
             with torch.no_grad():
                 for name, params in groups:
-                    flat = torch.cat([p.detach().float().view(-1) for p in params])
+                    flat = torch.cat([p.detach().double().view(-1) for p in params])
                     stats[name] = {
-                        "mean": round(float(flat.mean().item()), 6),
-                        "std": round(float(flat.std().item()), 6),
-                        "l2": round(float(torch.linalg.vector_norm(flat).item()), 4),
-                        "max_abs": round(float(flat.abs().max().item()), 5),
+                        "mean": _metric(flat.mean().item(), 6),
+                        "std": _metric(flat.std().item(), 6),
+                        "l2": _metric(torch.linalg.vector_norm(flat).item(), 4),
+                        "max_abs": _metric(flat.abs().max().item(), 5),
                     }
             return stats
 
+        checkpoint_dir = run_dir / "artifacts" / "checkpoints"
+        checkpoint_dir.mkdir(exist_ok=True)
+        retained = replay_steps(int(cfg["steps"]), int(cap["val_every"]))
+        best_step = None
+        digests: dict[int, str] = {}
+
         def save_snapshot(tag: str, step_num: int, loss_val: float | None, val_loss_val: float | None) -> None:
-            rel = f"artifacts/snap_{tag}.pt"
+            nonlocal best_step
+            path = checkpoint_dir / f"step-{step_num}.pt"
             lstats = layer_weight_stats()
-            torch.save(
-                {
-                    "tag": tag,
-                    "step": step_num,
-                    "loss": loss_val,
-                    "val_loss": val_loss_val,
-                    "layer_stats": lstats,
-                    "state_dict": {k: v.detach().cpu().half() for k, v in model.state_dict().items()},
-                },
-                run_dir / rel,
-            )
+            payload = {
+                "tag": tag, "step": step_num, "loss": loss_val, "val_loss": val_loss_val,
+                "run_id": spec["id"], "dataset_sha256": spec["input"]["sha256"], "chars": chars,
+                "layer_stats": lstats,
+                "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            }
+            if not path.exists():
+                save_weights(path, payload)
+            if step_num not in digests:
+                with path.open("rb") as stream:
+                    digests[step_num] = hashlib.file_digest(stream, "sha256").hexdigest()
+            if tag != "checkpoint":
+                save_weights(run_dir / "artifacts" / f"snap_{tag}.pt", payload)
             w.event({
                 "type": "snapshot",
                 "step": step_num,
                 "t": round(time.perf_counter() - t0, 3),
                 "tag": tag,
-                "file": rel,
+                "file": path.relative_to(run_dir).as_posix(),
+                "sha256": digests[step_num],
                 "loss": loss_val,
                 "val_loss": val_loss_val,
                 "layer_stats": lstats,
             })
+            if tag == "diverged":
+                retained.add(step_num)
+            if tag == "best":
+                previous = best_step
+                best_step = step_num
+                if previous is not None and previous not in retained and previous != best_step:
+                    retire_weights(checkpoint_dir / f"step-{previous}.pt")
+                    digests.pop(previous, None)
+
+        def validate_at(step_num: int, train_loss: float | None) -> float:
+            val_loss, sample = eval_val_and_sample()
+            if not math.isfinite(val_loss):
+                save_snapshot("diverged", step_num, train_loss, None)
+                raise FloatingPointError(f"第 {step_num} 步验证损失出现 NaN/Inf，已保留发散权重")
+            w.event({
+                "type": "val", "step": step_num, "t": round(time.perf_counter() - t0, 3),
+                "val_loss": round(val_loss, 5), "sample": sample,
+            })
+            return val_loss
 
         # 记录初始权重副本，用于计算参数移动距离
         init_flat = {
@@ -414,6 +412,7 @@ def _run_subprocess(run_dir: Path) -> int:
         )
 
         steps = int(cfg["steps"])
+        lr_schedule = cfg.get("lr_schedule", "constant")
         log_every = int(cap["log_every"])
         val_every = int(cap["val_every"])
         param_every = int(cap["param_every"])
@@ -430,15 +429,9 @@ def _run_subprocess(run_dir: Path) -> int:
             "vocab_size": len(chars),
         })
 
-        init_val_loss, init_sample = eval_val_and_sample()
-        w.event({
-            "type": "val",
-            "step": 0,
-            "t": round(time.perf_counter() - t0, 3),
-            "val_loss": round(init_val_loss, 5),
-            "sample": init_sample,
-        })
-        save_snapshot("init", 0, round(init_val_loss, 5), round(init_val_loss, 5))
+        init_val_loss = validate_at(0, None)
+        save_snapshot("init", 0, None, round(init_val_loss, 5))
+        save_snapshot("best", 0, None, round(init_val_loss, 5))
         best_val = init_val_loss
         diverged_saved = False
 
@@ -458,7 +451,7 @@ def _run_subprocess(run_dir: Path) -> int:
             loss_val = float(loss.item())
 
             if math.isnan(loss_val) or math.isinf(loss_val):
-                save_snapshot("diverged", step, None, None)
+                save_snapshot("diverged", step - 1, None, None)
                 msg = f"第 {step} 步损失出现 NaN/Inf，训练发散并已自动停止（前 {step - 1} 步数据完整保留）"
                 w.event({"type": "error", "step": step, "t": round(time.perf_counter() - t0, 3), "message": msg})
                 w.status("failed", error=msg, last_step=step)
@@ -485,7 +478,7 @@ def _run_subprocess(run_dir: Path) -> int:
             total_grad = math.sqrt(sq_total)
 
             if grad_bad or math.isnan(total_grad) or math.isinf(total_grad):
-                save_snapshot("diverged", step, round(loss_val, 5), None)
+                save_snapshot("diverged", step - 1, round(loss_val, 5), None)
                 msg = f"第 {step} 步梯度出现 NaN/Inf，训练发散并已自动停止（前 {step - 1} 步数据完整保留）"
                 w.event({"type": "error", "step": step, "t": round(time.perf_counter() - t0, 3), "message": msg})
                 w.status("failed", error=msg, last_step=step)
@@ -495,7 +488,12 @@ def _run_subprocess(run_dir: Path) -> int:
             if grad_clip > 0.0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
 
+            lr = _step_lr(float(cfg["lr"]), lr_schedule, step, steps)
+            for group in optimizer.param_groups:
+                group["lr"] = lr
             optimizer.step()
+            completed_steps = step
+            applied_lr = float(optimizer.param_groups[0]["lr"])
 
             if not diverged_saved and loss_val > max(init_val_loss * 3.0, 12.0):
                 save_snapshot("diverged", step, round(loss_val, 5), None)
@@ -508,11 +506,11 @@ def _run_subprocess(run_dir: Path) -> int:
                     "t": round(time.perf_counter() - t0, 3),
                     "loss": round(loss_val, 5),
                     "grad_norm": round(total_grad, 5),
-                    "lr": float(optimizer.param_groups[0]["lr"]),
+                    "lr": applied_lr,
                     "layers": layer_grads,
                 })
             else:
-                w.beat()
+                w.event({"type": "lr", "step": step, "lr": applied_lr, "t": round(time.perf_counter() - t0, 3)})
 
             if step % param_every == 0 or step == steps:
                 with torch.no_grad():
@@ -522,44 +520,40 @@ def _run_subprocess(run_dir: Path) -> int:
                     }
                     step_sq = 0.0
                     init_sq = 0.0
-                    layer_dists: dict[str, float] = {}
+                    layer_dists: dict[str, float | None] = {}
                     for name in group_names:
-                        d_prev = float(torch.linalg.vector_norm(cur_flat[name] - prev_flat[name]).item())
-                        d_init = float(torch.linalg.vector_norm(cur_flat[name] - init_flat[name]).item())
+                        current = cur_flat[name].double()
+                        d_prev = torch.linalg.vector_norm(current - prev_flat[name]).item()
+                        d_init = torch.linalg.vector_norm(current - init_flat[name]).item()
                         step_sq += d_prev * d_prev
                         init_sq += d_init * d_init
-                        layer_dists[name] = round(d_init, 5)
+                        layer_dists[name] = _metric(d_init, 5)
                     prev_flat = cur_flat
                 w.event({
                     "type": "param",
                     "step": step,
                     "t": round(time.perf_counter() - t0, 3),
-                    "update_norm": round(math.sqrt(step_sq), 5),
-                    "dist_from_init": round(math.sqrt(init_sq), 5),
+                    "update_norm": _metric(math.sqrt(step_sq), 5),
+                    "dist_from_init": _metric(math.sqrt(init_sq), 5),
                     "layers": layer_dists,
                 })
 
             if step % val_every == 0 or step == steps:
-                vloss, sample_txt = eval_val_and_sample()
-                w.event({
-                    "type": "val",
-                    "step": step,
-                    "t": round(time.perf_counter() - t0, 3),
-                    "val_loss": round(vloss, 5),
-                    "sample": sample_txt,
-                })
+                vloss = validate_at(step, round(loss_val, 5))
+                if step in retained and step < steps:
+                    save_snapshot("checkpoint", step, round(loss_val, 5), round(vloss, 5))
                 if vloss < best_val:
                     best_val = vloss
                     save_snapshot("best", step, round(loss_val, 5), round(vloss, 5))
 
-        save_snapshot("final", steps, round(loss_val, 5), round(best_val, 5))
+        save_snapshot("final", steps, round(loss_val, 5), round(vloss, 5))
         w.status("done", last_step=steps)
         w.close()
         return 0
     except Exception as e:  # noqa: BLE001
         msg = f"{type(e).__name__}: {e}"
         w.event({"type": "error", "t": round(time.perf_counter() - t0, 3), "message": msg})
-        w.status("failed", error=msg)
+        w.status("failed", error=msg, last_step=completed_steps)
         w.close()
         return 1
 

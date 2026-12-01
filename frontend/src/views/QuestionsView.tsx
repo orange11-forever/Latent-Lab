@@ -8,7 +8,19 @@ import {
   SourceBadge,
   StatusBadge,
 } from "../components/Formatters";
-import type { CompareResult, Question, RunRecord } from "../types";
+import type { CompareResult, Question, RunRecord, RunSource } from "../types";
+
+function groupForComparison(runs: RunRecord[]): RunRecord[][] {
+  const groups = new Map<string, RunRecord[]>();
+  for (const run of runs) {
+    const { source, kind, environment } = run.spec;
+    const key = JSON.stringify([source, kind, environment.base_url || environment.ollama_url]);
+    const group = groups.get(key);
+    if (group) group.push(run);
+    else groups.set(key, [run]);
+  }
+  return [...groups.values()].filter((group) => group.length >= 2);
+}
 
 export function QuestionsView({
   questions,
@@ -28,12 +40,13 @@ export function QuestionsView({
   onNewRunForQuestion: (qid: string, source?: "ollama" | "pytorch") => void;
   onCloneRun: (run: RunRecord) => void;
   onOpenRun: (rid: string) => void;
-  onOpenCompare: (source: "ollama" | "pytorch", runIds: string[]) => void;
+  onOpenCompare: (source: RunSource, runIds: string[]) => void;
   onRefreshGlobal: () => void;
 }) {
   const activeId = selectedId || questions[0]?.id || null;
   const [detail, setDetail] = useState<{ question: Question; runs: RunRecord[] } | null>(null);
   const [cmp, setCmp] = useState<CompareResult | null>(null);
+  const [groupId, setGroupId] = useState("");
   const [conclusion, setConclusion] = useState("pending");
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
@@ -52,21 +65,26 @@ export function QuestionsView({
       setDetail(d);
       setConclusion(d.question.conclusion || "pending");
       setNote(d.question.note || "");
-      const sameSourceRuns = d.runs.filter(
-        (r) => r.spec.source === d.runs[0]?.spec.source
-      );
-      if (sameSourceRuns.length >= 2) {
-        const c = await api.compareRuns(sameSourceRuns.map((r) => r.spec.id));
-        if (alive) setCmp(c);
-      } else {
-        setCmp(null);
-      }
     };
     load();
     return () => {
       alive = false;
     };
   }, [activeId, questions]);
+
+  const groups = groupForComparison(detail?.runs || []);
+  const group = groups.find((g) => g.some((r) => r.spec.id === groupId)) || groups[0];
+  const groupKey = (group || []).map((r) => r.spec.id + "/" + r.status.status).join(",");
+  useEffect(() => {
+    let active = true;
+    setCmp(null);
+    if (group) {
+      api.compareRuns(group.map((r) => r.spec.id)).then((c) => {
+        if (active) setCmp(c);
+      }).catch(() => { if (active) setCmp(null); });
+    }
+    return () => { active = false; };
+  }, [groupKey]);
 
   async function saveConclusion() {
     if (!detail) return;
@@ -133,7 +151,7 @@ export function QuestionsView({
                       className="btn sm"
                       onClick={() => onNewRunForQuestion(detail.question.id, "ollama")}
                     >
-                      ＋ Ollama 运行
+                      ＋ 推理运行
                     </button>
                     <button
                       className="btn sm"
@@ -161,16 +179,20 @@ export function QuestionsView({
 
                 <h3>
                   <span>这个问题下的运行 ({detail.runs.length})</span>
-                  {detail.runs.length >= 2 && (
+                  {group && (
                     <span className="r">
+                      {groups.length > 1 && <select aria-label="对照组" value={group[0].spec.id}
+                        onChange={(e) => setGroupId(e.target.value)}>
+                        {groups.map(([r]) => <option key={r.spec.id} value={r.spec.id}>
+                          {r.spec.environment.runtime || r.spec.source} · {r.spec.kind} · {r.spec.environment.base_url || r.spec.id}
+                        </option>)}
+                      </select>}
                       <button
                         className="btn sm primary"
                         onClick={() =>
                           onOpenCompare(
-                            detail.runs[0].spec.source,
-                            detail.runs
-                              .filter((r) => r.spec.source === detail.runs[0].spec.source)
-                              .map((r) => r.spec.id)
+                            group[0].spec.source,
+                            group.map((r) => r.spec.id)
                           )
                         }
                       >
@@ -214,17 +236,16 @@ export function QuestionsView({
                             {r.spec.id}
                           </td>
                           <td>
-                            <SourceBadge source={r.spec.source} />
+                            <SourceBadge source={r.spec.source} kind={r.spec.kind} />
                           </td>
                           <td>{r.meta.label || r.spec.model?.name}</td>
                           <td>
                             <StatusBadge status={r.status.status} />
                           </td>
                           <td className="num">
-                            {r.spec.source === "ollama"
-                              ? `输入 ${fmtSec(r.summary?.server?.prompt_eval_s)} / 输出 ${fmtSec(
-                                  r.summary?.server?.eval_s
-                                )}`
+                            {r.spec.source !== "pytorch"
+                              ? `整轮中位数 ${fmtSec(r.summary?.aggregate?.wall_s?.median)}`
+                              : r.spec.kind === "inference" ? `探针前向 ${fmtSec(r.summary?.probe_forward_s)}`
                               : `最低 loss ${fmtNum(r.summary?.min_loss)} · 梯度峰值 ${fmtNum(
                                   r.summary?.max_grad_norm,
                                   1
@@ -245,7 +266,7 @@ export function QuestionsView({
                   </table>
                 )}
 
-                {cmp && cmp.comparison.same_source && (
+                {cmp && cmp.comparison.can_overlay && (
                   <div style={{ marginTop: 14 }}>
                     <div
                       className={`note ${
@@ -301,6 +322,7 @@ export function QuestionsView({
 }
 
 function QuestionQuickChart({ cmp }: { cmp: CompareResult }) {
+  if (cmp.comparison.source === "pytorch" && cmp.comparison.kind === "inference") return null;
   if (cmp.comparison.source === "pytorch") {
     const option = {
       grid: { left: 46, right: 16, top: 26, bottom: 28 },
@@ -332,6 +354,8 @@ function QuestionQuickChart({ cmp }: { cmp: CompareResult }) {
   const labels = cmp.runs.map(
     (r) => `${r.spec.id} · ${r.meta.label || r.spec.model?.name}`
   );
+  const compareMedians = cmp.comparison.source !== "ollama" ||
+    cmp.runs.some((r) => (r.spec.config.repetitions ?? 1) > 1);
   const option = {
     grid: { left: 160, right: 24, top: 28, bottom: 26 },
     tooltip: { trigger: "axis" as const, axisPointer: { type: "shadow" as const } },
@@ -342,26 +366,30 @@ function QuestionQuickChart({ cmp }: { cmp: CompareResult }) {
       splitLine: { lineStyle: { color: "#1f2733" } },
     },
     yAxis: { type: "category" as const, data: labels },
-    series: [
+    series: compareMedians ? [
+      { name: "整轮耗时中位数", type: "bar" as const,
+        data: cmp.runs.map((r) => r.summary.aggregate?.wall_s?.median ?? null),
+        itemStyle: { color: "#36c5a0" } },
+    ] : [
       {
         name: "模型加载",
         type: "bar" as const,
         stack: "total",
-        data: cmp.runs.map((r) => +(r.summary?.server?.load_s || 0).toFixed(3)),
+        data: cmp.runs.map((r) => r.summary?.server?.load_s ?? null),
         itemStyle: { color: "#6b7a90" },
       },
       {
         name: "处理输入",
         type: "bar" as const,
         stack: "total",
-        data: cmp.runs.map((r) => +(r.summary?.server?.prompt_eval_s || 0).toFixed(3)),
+        data: cmp.runs.map((r) => r.summary?.server?.prompt_eval_s ?? null),
         itemStyle: { color: "#4c9aff" },
       },
       {
         name: "生成输出",
         type: "bar" as const,
         stack: "total",
-        data: cmp.runs.map((r) => +(r.summary?.server?.eval_s || 0).toFixed(3)),
+        data: cmp.runs.map((r) => r.summary?.server?.eval_s ?? null),
         itemStyle: { color: "#9b7bff" },
       },
     ],
