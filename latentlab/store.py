@@ -35,10 +35,22 @@ def now_iso() -> str:
 
 
 def write_json(path: Path, data: Any) -> None:
-    """原子写入：先写临时文件再替换，避免读到半个文件。"""
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    """原子写入：先写临时文件再替换，避免读到半个文件（兼容 Windows 并发读取锁重试）。"""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        deadline = time.monotonic() + 1.5
+        while True:
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def read_json(path: Path, default: Any = None) -> Any:

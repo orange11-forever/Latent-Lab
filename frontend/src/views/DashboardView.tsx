@@ -9,22 +9,30 @@ import {
   SourceBadge,
   StatusBadge,
 } from "../components/Formatters";
-import type { ExperimentMode, Question, RunRecord } from "../types";
+import type { ExperimentMode, Question, RunRecord, SweepRecord } from "../types";
 
 export function DashboardView({
   runs,
   questions,
+  sweeps = [],
   onOpenRun,
   onOpenQuestion,
   onOpenInternals,
+  onOpenSweeps,
+  onOpenNewSweep,
+  onOpenImport,
   onNewRun,
   onNewQuestion,
 }: {
   runs: RunRecord[];
   questions: Question[];
+  sweeps?: SweepRecord[];
   onOpenRun: (rid: string) => void;
   onOpenQuestion: (qid: string) => void;
   onOpenInternals?: () => void;
+  onOpenSweeps?: (sid?: string) => void;
+  onOpenNewSweep?: (baselineRunId?: string | null) => void;
+  onOpenImport?: () => void;
   onNewRun: (source?: "ollama" | "pytorch" | ExperimentMode) => void;
   onNewQuestion: () => void;
 }) {
@@ -264,6 +272,72 @@ export function DashboardView({
                 下钻该次探针详情 →
               </a>
             </div>
+          </div>
+        )}
+      </div>
+
+      {/* 单变量批量扫参与离线实验包快捷栏 (v0.4) */}
+      <div className="card" style={{ marginTop: 14 }}>
+        <h3>
+          <span>⇄ 单变量批量扫参与离线实验包</span>
+          <span className="r">
+            {onOpenImport && (
+              <button className="btn sm" onClick={onOpenImport}>
+                ↑ 导入实验包 (.zip)
+              </button>
+            )}
+            {onOpenSweeps && sweeps.length > 0 && (
+              <button className="btn sm" onClick={() => onOpenSweeps(sweeps[0]?.id)}>
+                查看全部扫参 ({sweeps.length}) →
+              </button>
+            )}
+            {onOpenNewSweep && (
+              <button
+                className="btn sm primary"
+                onClick={() => onOpenNewSweep(runs[0]?.spec.id || null)}
+              >
+                ＋ 新建单变量扫参
+              </button>
+            )}
+          </span>
+        </h3>
+        {sweeps.length === 0 ? (
+          <div className="mini">
+            选定任意一次基准运行后，可指定单个参数（如学习率、批大小、温度或最大长度）依次串行跑完多组候选值，自动生成参数敏感度曲线并支持导出离线 `.zip` 实验包。
+          </div>
+        ) : (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <div className="mini" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <SourceBadge source={sweeps[0].source} kind={sweeps[0].kind} />
+              <strong style={{ color: "var(--text)" }}>{sweeps[0].title}</strong>
+              <span>
+                完成 {sweeps[0].items.filter((i) => i.status === "done").length}/
+                {sweeps[0].items.length}
+              </span>
+              <StatusBadge
+                status={sweeps[0].status === "pending" ? "queued" : sweeps[0].status}
+              />
+            </div>
+            {onOpenSweeps && (
+              <a
+                href={`#${sweeps[0].id}`}
+                style={{ color: "var(--ollama)", fontSize: 12 }}
+                onClick={(e) => {
+                  e.preventDefault();
+                  onOpenSweeps(sweeps[0].id);
+                }}
+              >
+                打开参数敏感度汇总曲线 →
+              </a>
+            )}
           </div>
         )}
       </div>

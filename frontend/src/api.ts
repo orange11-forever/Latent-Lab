@@ -1,4 +1,5 @@
 import type {
+  ArchiveImportResponse,
   AttentionSlice,
   CharSnapshotItem,
   CompareResult,
@@ -10,11 +11,15 @@ import type {
   ProbeConfig,
   ProbeOverview,
   Question,
+  QuestionReportMdResponse,
   RunRecord,
   RunEvent,
   RunStatus,
   StartInferenceRunRequest,
   StartProbeRunRequest,
+  StartSweepRequest,
+  SweepRecord,
+  SweepVariablesResponse,
   SystemStatus,
   TokenDrilldown,
 } from "./types";
@@ -126,4 +131,39 @@ export const api = {
     req<AttentionSlice>(`/api/runs/${rid}/probe/attention?layer=${layer}&head=${head}`),
   getProbeToken: (rid: string, pos: number, layer: number) =>
     req<TokenDrilldown>(`/api/runs/${rid}/probe/token?pos=${pos}&layer=${layer}`),
+
+  // 单变量批量扫参 (v0.4)
+  getSweepVariables: (rid: string) =>
+    req<SweepVariablesResponse>(`/api/sweeps/variables/${rid}`),
+  startSweep: (body: StartSweepRequest) =>
+    req<SweepRecord>("/api/sweeps", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listSweeps: () => req<SweepRecord[]>("/api/sweeps"),
+  getSweep: (sid: string) => req<SweepRecord>(`/api/sweeps/${sid}`),
+  cancelSweep: (sid: string) =>
+    req<SweepRecord>(`/api/sweeps/${sid}/cancel`, { method: "POST" }),
+
+  // 研究报告导出与离线自包含实验包归档 (v0.4)
+  getQuestionReportMd: (qid: string) =>
+    req<QuestionReportMdResponse>(`/api/questions/${qid}/report.md`),
+  getQuestionReportDownloadUrl: (qid: string) =>
+    `/api/questions/${encodeURIComponent(qid)}/report.md?download=1`,
+  getQuestionExportZipUrl: (qid: string, includeArtifacts: boolean) =>
+    `/api/questions/${encodeURIComponent(qid)}/export.zip?include_artifacts=${
+      includeArtifacts ? "true" : "false"
+    }`,
+  getRunExportZipUrl: (rid: string, includeArtifacts: boolean) =>
+    `/api/runs/${encodeURIComponent(rid)}/export.zip?include_artifacts=${
+      includeArtifacts ? "true" : "false"
+    }`,
+  importBundleZip: async (file: File | ArrayBuffer): Promise<ArchiveImportResponse> => {
+    const body = file instanceof ArrayBuffer ? file : await file.arrayBuffer();
+    return req<ArchiveImportResponse>("/api/archive/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/zip" },
+      body,
+    });
+  },
 };

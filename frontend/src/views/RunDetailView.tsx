@@ -19,6 +19,7 @@ export function RunDetailView({
   questions,
   onBack,
   onCloneRun,
+  onStartSweep,
   onOpenQuestion,
   onRefreshGlobal,
 }: {
@@ -26,6 +27,7 @@ export function RunDetailView({
   questions: Question[];
   onBack: () => void;
   onCloneRun: (run: RunRecord) => void;
+  onStartSweep: (run: RunRecord) => void;
   onOpenQuestion: (qid: string) => void;
   onRefreshGlobal: () => void;
 }) {
@@ -149,6 +151,21 @@ export function RunDetailView({
             打开所属问题
           </button>
         )}
+        <a
+          className="btn sm"
+          href={api.getRunExportZipUrl(run.spec.id, true)}
+          download
+          title="导出包含冻结配置、事件流与快照产物的自包含实验包 (.zip)"
+        >
+          ↓ 导出 (.zip)
+        </a>
+        <button
+          className="btn sm"
+          onClick={() => onStartSweep(run)}
+          title="固定该次运行的其余配置，仅对单个参数批量取多个候选值串行扫参"
+        >
+          ⇄ 单变量扫参
+        </button>
         <button className="btn sm primary" onClick={() => onCloneRun(run)}>
           改一个条件重跑
         </button>

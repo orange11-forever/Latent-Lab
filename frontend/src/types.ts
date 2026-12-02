@@ -402,3 +402,79 @@ export interface TokenDrilldown {
   heads_weights_at_layer: number[][];
   epistemic_notice: string;
 }
+
+export interface SweepVariableOption {
+  key: string;
+  label: string;
+  type: "float" | "int" | "enum" | "bool";
+  current: any;
+  suggested: any[];
+  choices?: any[];
+}
+
+export interface SweepVariablesResponse {
+  run_id: string;
+  source: string;
+  kind: string;
+  baseline_label: string;
+  variables: SweepVariableOption[];
+}
+
+export interface StartSweepRequest {
+  baseline_run_id: string;
+  variable_key: string;
+  values: any[];
+  question_id?: string | null;
+  auto_create_question?: boolean;
+  title?: string | null;
+}
+
+export interface SweepItem {
+  index: number;
+  value: any;
+  run_id: string | null;
+  status: "pending" | "running" | "done" | "failed" | "cancelled" | string;
+  error?: string | null;
+  primary_metric?: number | null;
+  secondary_metric?: number | null;
+}
+
+export interface SweepRecord {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  baseline_run_id: string;
+  question_id?: string | null;
+  source: string;
+  kind: string;
+  variable_key: string;
+  variable_label: string;
+  values: any[];
+  status: "running" | "done" | "cancelled" | "failed" | string;
+  items: SweepItem[];
+  metrics_meta: {
+    primary_key: string;
+    primary_label: string;
+    secondary_key: string;
+    secondary_label: string;
+  };
+  comparison?: {
+    control_status: string;
+    control_message: string;
+    changed_keys?: string[];
+  } | null;
+}
+
+export interface QuestionReportMdResponse {
+  question_id: string;
+  filename: string;
+  markdown: string;
+}
+
+export interface ArchiveImportResponse {
+  ok: boolean;
+  question_id: string | null;
+  run_ids: string[];
+  id_map: Record<string, string>;
+}

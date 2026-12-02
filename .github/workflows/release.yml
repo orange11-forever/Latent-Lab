@@ -1,0 +1,87 @@
+name: Release Windows Portable Bundle
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-windows:
+    name: Build & Package LatentLab (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies & build SPA
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies, CPU PyTorch & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run full test suite
+        env:
+          TOKENIZERS_PARALLELISM: "false"
+        run: python -m pytest -v
+
+      - name: Build LatentLab portable directory via PyInstaller
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean packaging/latentlab.spec
+          if (Test-Path "README.md") {
+            Copy-Item "README.md" -Destination "dist/LatentLab/" -Force
+          }
+          Get-ChildItem -Path "." -Filter "start_latent_lab*" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName -Destination "dist/LatentLab/" -Force
+          }
+
+      - name: Smoke-test frozen child worker dispatch
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "dist/LatentLab/LatentLab.exe"
+          $proc = Start-Process -FilePath $exe -ArgumentList @("-m", "latentlab.trainer") -Wait -PassThru
+          if ($proc.ExitCode -ne 2) {
+            throw "Expected worker usage exit code 2, got $($proc.ExitCode)"
+          }
+
+      - name: Archive LatentLab-Windows-x64.zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/LatentLab" -DestinationPath "dist/LatentLab-Windows-x64.zip" -Force
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LatentLab-Windows-x64
+          path: dist/LatentLab-Windows-x64.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/LatentLab-Windows-x64.zip
+          generate_release_notes: true
