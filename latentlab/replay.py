@@ -97,8 +97,11 @@ def _timeline(run_dir: Path, spec: dict) -> tuple[list[dict], dict[str, tuple[Pa
             if not path.resolve().is_relative_to(run_dir.resolve()):
                 raise ValueError("权重路径超出当前运行目录")
             saved = load_weights(path, spec, metadata=True)
+            allowed_run_ids = {spec["id"]}
+            if spec.get("origin_id"):
+                allowed_run_ids.add(spec["origin_id"])
             if step is not None:
-                if saved["step"] != step or saved.get("run_id") != spec["id"]:
+                if saved["step"] != step or saved.get("run_id") not in allowed_run_ids:
                     raise ValueError("检查点文件名与其中的训练步数或运行编号不一致")
             elif saved.get("tag") != tag:
                 raise ValueError("快照标记与文件名不一致")

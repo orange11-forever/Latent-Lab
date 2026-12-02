@@ -29,6 +29,8 @@ export function QuestionsView({
   onNewQuestion,
   onNewRunForQuestion,
   onCloneRun,
+  onStartSweepForQuestion,
+  onExportQuestion,
   onOpenRun,
   onOpenCompare,
   onRefreshGlobal,
@@ -39,6 +41,8 @@ export function QuestionsView({
   onNewQuestion: () => void;
   onNewRunForQuestion: (qid: string, source?: ExperimentMode | "ollama" | "pytorch") => void;
   onCloneRun: (run: RunRecord) => void;
+  onStartSweepForQuestion: (baselineRun: RunRecord, qid: string) => void;
+  onExportQuestion: (question: Question) => void;
   onOpenRun: (rid: string) => void;
   onOpenCompare: (source: RunSource, runIds: string[]) => void;
   onRefreshGlobal: () => void;
@@ -146,7 +150,28 @@ export function QuestionsView({
                   <span>
                     {detail.question.id} · {detail.question.title}
                   </span>
-                  <span className="r">
+                  <span className="r" style={{ flexWrap: "wrap" }}>
+                    <button
+                      className="btn sm"
+                      onClick={() => onExportQuestion(detail.question)}
+                      title="预览 Markdown 报告或下载离线自包含实验包 (.zip)"
+                    >
+                      ↓ 导出报告 / 实验包
+                    </button>
+                    {detail.runs.length > 0 && (
+                      <button
+                        className="btn sm"
+                        onClick={() => {
+                          const latestRun = [...detail.runs].sort(
+                            (a, b) => (b.spec.seq ?? 0) - (a.spec.seq ?? 0)
+                          )[0];
+                          onStartSweepForQuestion(latestRun, detail.question.id);
+                        }}
+                        title="以该问题下最新一次运行为基准发起批量单变量扫参"
+                      >
+                        ⇄ 批量扫参
+                      </button>
+                    )}
                     <button
                       className="btn sm"
                       onClick={() => onNewRunForQuestion(detail.question.id)}

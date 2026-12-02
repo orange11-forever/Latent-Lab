@@ -8,18 +8,21 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .archive import export_question_zip, export_run_zip, generate_question_report_md, import_bundle_zip
 from .compare import compare_runs
 from .inference import EndpointChanged, InferenceRegistry, InferenceRunner, RunOwnedElsewhere
 from .probe import (
@@ -36,10 +39,31 @@ from .probe import (
 )
 from .replay import compare_replay, read_replay
 from .store import TERMINAL, Store, inference_arrivals, read_json, summarize, write_json
+from .sweep import SweepManager, available_sweep_variables
 from .trainer import TrainingManager, build_training_spec, torch_status
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-WEB_DIR = Path(__file__).resolve().parent / "web"
+
+
+def _resolve_web_dir() -> Path:
+    direct = Path(__file__).resolve().parent / "web"
+    if getattr(sys, "frozen", False):
+        meipass_web = Path(getattr(sys, "_MEIPASS", PROJECT_ROOT)) / "latentlab" / "web"
+        if meipass_web.is_dir():
+            return meipass_web
+        exe_web = Path(sys.executable).resolve().parent / "latentlab" / "web"
+        if exe_web.is_dir():
+            return exe_web
+    return direct
+
+
+def _default_data_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "data"
+    return PROJECT_ROOT / "data"
+
+
+WEB_DIR = _resolve_web_dir()
 LOCAL_BROWSER_ORIGIN = r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?"
 
 
@@ -147,8 +171,18 @@ class BackendUrlRequest(BaseModel):
     url: str
 
 
+class SweepCreateRequest(BaseModel):
+    baseline_run_id: str
+    variable_key: str
+    values: list[Any]
+    question_id: str | None = None
+    auto_create_question: bool = True
+    title: str | None = None
+
+
 def create_app(data_dir: Path | None = None) -> FastAPI:
-    root_data = Path(data_dir or os.environ.get("LATENTLAB_DATA") or (PROJECT_ROOT / "data"))
+    web_dir = _resolve_web_dir()
+    root_data = Path(data_dir or os.environ.get("LATENTLAB_DATA") or _default_data_dir())
     store = Store(root_data)
     train_mgr = TrainingManager(PROJECT_ROOT)
     probe_mgr = ProbeManager(PROJECT_ROOT)
@@ -166,6 +200,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     saved_urls = _load_settings().get("backend_urls", {})
     backends = InferenceRegistry(ollama_url=saved_urls.get("ollama"), openai_url=saved_urls.get("openai_compatible"))
     inference_runner = InferenceRunner(backends)
+    sweep_mgr = SweepManager(
+        store=store,
+        backends=backends,
+        inference_runner=inference_runner,
+        train_mgr=train_mgr,
+        probe_mgr=probe_mgr,
+        default_hf_endpoint_fn=lambda: _load_settings()["hf_endpoint"],
+    )
 
     app = FastAPI(title="Latent Lab API", version=__version__)
     authenticated = bool(os.environ.get("LATENTLAB_OPENAI_API_KEY"))
@@ -191,6 +233,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     app.state.ollama_runner = inference_runner
     app.state.train_mgr = train_mgr
     app.state.probe_mgr = probe_mgr
+    app.state.sweep_mgr = sweep_mgr
 
     # ---------- 系统状态 ----------
     @app.get("/api/system/status")
@@ -619,18 +662,123 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         diff = compare_runs(runs)
         return {"comparison": diff, "runs": runs, "series": series_by_run}
 
+    # ---------- 单变量批量扫参 ----------
+    @app.get("/api/sweeps/variables/{rid}")
+    def api_sweep_variables(rid: str) -> dict[str, Any]:
+        try:
+            run = store.get_run(rid, with_summary=False)
+        except KeyError as e:
+            raise HTTPException(404, f"找不到运行 {rid}") from e
+        return available_sweep_variables(run)
+
+    @app.get("/api/sweeps")
+    def api_list_sweeps(question_id: str | None = None) -> list[dict[str, Any]]:
+        return sweep_mgr.list_sweeps(question_id=question_id)
+
+    @app.post("/api/sweeps")
+    def api_create_sweep(body: SweepCreateRequest) -> dict[str, Any]:
+        try:
+            return sweep_mgr.create_sweep(
+                baseline_run_id=body.baseline_run_id,
+                variable_key=body.variable_key,
+                values=body.values,
+                question_id=body.question_id,
+                auto_create_question=body.auto_create_question,
+                title=body.title,
+            )
+        except KeyError as e:
+            raise HTTPException(404, f"找不到关联记录：{e}") from e
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.get("/api/sweeps/{sid}")
+    def api_get_sweep(sid: str) -> dict[str, Any]:
+        try:
+            return sweep_mgr.get_sweep(sid)
+        except KeyError as e:
+            raise HTTPException(404, f"找不到扫参任务 {sid}") from e
+
+    @app.post("/api/sweeps/{sid}/cancel")
+    def api_cancel_sweep(sid: str) -> dict[str, Any]:
+        try:
+            return sweep_mgr.cancel(sid)
+        except KeyError as e:
+            raise HTTPException(404, f"找不到扫参任务 {sid}") from e
+
+    # ---------- 离线报告与归档导出/导入 ----------
+    @app.get("/api/questions/{qid}/report.md")
+    def api_question_report_md(qid: str, download: bool = False):
+        try:
+            md = generate_question_report_md(store, qid)
+        except KeyError as e:
+            raise HTTPException(404, f"找不到问题 {qid}") from e
+        filename = f"latentlab_{qid}_report.md"
+        if download:
+            return Response(
+                content=md,
+                media_type="text/markdown; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+        return {"question_id": qid, "filename": filename, "markdown": md}
+
+    @app.get("/api/questions/{qid}/export.zip")
+    def api_export_question_zip(qid: str, include_artifacts: bool = True) -> Response:
+        try:
+            zip_bytes = export_question_zip(store, qid, include_artifacts=include_artifacts)
+        except KeyError as e:
+            raise HTTPException(404, f"找不到问题 {qid}") from e
+        filename = f"latentlab_{qid}_bundle.zip"
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.get("/api/runs/{rid}/export.zip")
+    def api_export_run_zip(rid: str, include_artifacts: bool = True) -> Response:
+        try:
+            zip_bytes = export_run_zip(store, rid, include_artifacts=include_artifacts)
+        except KeyError as e:
+            raise HTTPException(404, f"找不到运行 {rid}") from e
+        filename = f"latentlab_{rid}_bundle.zip"
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.post("/api/archive/import")
+    async def api_import_archive(request: Request) -> dict[str, Any]:
+        ct = (request.headers.get("content-type") or "").lower()
+        raw: bytes | None = None
+        if ct.startswith("multipart/form-data"):
+            try:
+                form = await request.form()
+                for val in form.values():
+                    if hasattr(val, "read"):
+                        raw = await val.read()
+                        break
+            except Exception:  # noqa: BLE001
+                raw = None
+        if raw is None:
+            raw = await request.body()
+        try:
+            return import_bundle_zip(store, raw)
+        except (ValueError, zipfile.BadZipFile) as e:
+            raise HTTPException(400, str(e)) from e
+
     # ---------- 静态前端挂载 ----------
-    if WEB_DIR.is_dir() and (WEB_DIR / "index.html").exists():
-        assets_dir = WEB_DIR / "assets"
+    if web_dir.is_dir() and (web_dir / "index.html").exists():
+        assets_dir = web_dir / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         @app.get("/{full_path:path}")
         def serve_spa(full_path: str):
-            candidate = (WEB_DIR / full_path).resolve()
-            if full_path and candidate.is_file() and WEB_DIR.resolve() in candidate.parents:
+            candidate = (web_dir / full_path).resolve()
+            if full_path and candidate.is_file() and web_dir.resolve() in candidate.parents:
                 return FileResponse(candidate)
-            return FileResponse(WEB_DIR / "index.html")
+            return FileResponse(web_dir / "index.html")
 
     return app
 

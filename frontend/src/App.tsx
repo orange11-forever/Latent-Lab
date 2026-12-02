@@ -1,17 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { ImportBundleModal, QuestionReportModal } from "./components/ArchiveModal";
 import { SourceBadge } from "./components/Formatters";
 import { NewQuestionModal, NewRunModal } from "./components/Modals";
-import type { ExperimentMode, InferenceBackend, Question, RunRecord, RunSource, SystemStatus } from "./types";
+import { SweepModal } from "./components/SweepModal";
+import type {
+  ExperimentMode,
+  InferenceBackend,
+  Question,
+  RunRecord,
+  RunSource,
+  SweepRecord,
+  SystemStatus,
+} from "./types";
 import { CompareView } from "./views/CompareView";
 import { DashboardView } from "./views/DashboardView";
 import { InternalsView } from "./views/InternalsView";
 import { QuestionsView } from "./views/QuestionsView";
 import { RunDetailView } from "./views/RunDetailView";
+import { SweepsView } from "./views/SweepsView";
 
 type Page =
   | "dashboard"
   | "questions"
+  | "sweeps"
   | "compare-inference"
   | "compare-pytorch"
   | "compare-probe"
@@ -22,10 +34,12 @@ export function App() {
   const [system, setSystem] = useState<SystemStatus | null>(null);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [runs, setRuns] = useState<RunRecord[]>([]);
+  const [sweeps, setSweeps] = useState<SweepRecord[]>([]);
 
   const [page, setPage] = useState<Page>("dashboard");
   const [selectedQuestionId, setSelectedQuestionId] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [selectedSweepId, setSelectedSweepId] = useState<string | null>(null);
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [backend, setBackend] = useState<InferenceBackend>("ollama");
   const [compareBackend, setCompareBackend] = useState<InferenceBackend>("ollama");
@@ -35,6 +49,16 @@ export function App() {
   const refreshing = useRef(false);
 
   const [showNewQuestion, setShowNewQuestion] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [reportModalQuestion, setReportModalQuestion] = useState<{
+    id: string;
+    title?: string;
+  } | null>(null);
+  const [sweepModalState, setSweepModalState] = useState<{
+    open: boolean;
+    baselineRunId?: string | null;
+    questionId?: string | null;
+  }>({ open: false });
   const [runModalState, setRunModalState] = useState<{
     open: boolean;
     source?: RunSource | ExperimentMode;
@@ -51,6 +75,7 @@ export function App() {
       api.getSystemStatus().then(setSystem),
       api.listQuestions().then(setQuestions),
       api.listRuns().then(setRuns),
+      api.listSweeps().then(setSweeps),
     ]);
     refreshing.current = false;
   }, []);
@@ -59,10 +84,10 @@ export function App() {
     refreshAll();
   }, [refreshAll]);
 
-  // 有运行在进行时加快刷新频率
-  const hasActiveRun = runs.some(
-    (r) => r.status.status === "running" || r.status.status === "queued"
-  );
+  // 有运行或扫参在进行时加快刷新频率
+  const hasActiveRun =
+    runs.some((r) => r.status.status === "running" || r.status.status === "queued") ||
+    sweeps.some((s) => s.status === "running");
   useEffect(() => {
     const iv = setInterval(refreshAll, hasActiveRun ? 1500 : 6000);
     return () => clearInterval(iv);
@@ -198,6 +223,13 @@ export function App() {
         </span>
 
         <div className="spacer" />
+        <button
+          className="btn"
+          onClick={() => setShowImportModal(true)}
+          title="导入离线自包含实验包 (.zip)"
+        >
+          ↑ 导入实验包
+        </button>
         <button className="btn" onClick={() => setShowNewQuestion(true)}>
           ＋ 新问题
         </button>
@@ -227,6 +259,26 @@ export function App() {
         </button>
 
         <div className="sec">单变量对照</div>
+        <button
+          className={`nav ${page === "sweeps" ? "on" : ""}`}
+          onClick={() => setPage("sweeps")}
+        >
+          ⇄ 批量扫参
+          <span
+            className="tag"
+            style={{
+              marginLeft: "auto",
+              borderColor: sweeps.some((s) => s.status === "running")
+                ? "var(--ok)"
+                : undefined,
+              color: sweeps.some((s) => s.status === "running")
+                ? "var(--ok)"
+                : undefined,
+            }}
+          >
+            {sweeps.length}
+          </span>
+        </button>
         <button
           className={`nav ${page === "compare-inference" ? "on" : ""}`}
           onClick={() => { setCompareBackend(backend); setCompareIds([]); setPage("compare-inference"); }}
@@ -296,9 +348,18 @@ export function App() {
           <DashboardView
             runs={runs}
             questions={questions}
+            sweeps={sweeps}
             onOpenRun={openRun}
             onOpenQuestion={openQuestion}
             onOpenInternals={() => setPage("internals")}
+            onOpenSweeps={(sid) => {
+              if (sid) setSelectedSweepId(sid);
+              setPage("sweeps");
+            }}
+            onOpenNewSweep={(baselineRunId) =>
+              setSweepModalState({ open: true, baselineRunId })
+            }
+            onOpenImport={() => setShowImportModal(true)}
             onNewRun={(source) => setRunModalState({ open: true, source })}
             onNewQuestion={() => setShowNewQuestion(true)}
           />
@@ -320,7 +381,32 @@ export function App() {
                 questionId: run.meta.question_id,
               })
             }
+            onStartSweepForQuestion={(baselineRun, qid) =>
+              setSweepModalState({
+                open: true,
+                baselineRunId: baselineRun.spec.id,
+                questionId: qid,
+              })
+            }
+            onExportQuestion={(question) =>
+              setReportModalQuestion({ id: question.id, title: question.title })
+            }
             onOpenRun={openRun}
+            onOpenCompare={openCompare}
+            onRefreshGlobal={refreshAll}
+          />
+        )}
+
+        {page === "sweeps" && (
+          <SweepsView
+            sweeps={sweeps}
+            selectedSweepId={selectedSweepId}
+            onSelectSweep={setSelectedSweepId}
+            onOpenNewSweep={(baselineRunId) =>
+              setSweepModalState({ open: true, baselineRunId })
+            }
+            onOpenRun={openRun}
+            onOpenQuestion={openQuestion}
             onOpenCompare={openCompare}
             onRefreshGlobal={refreshAll}
           />
@@ -341,6 +427,13 @@ export function App() {
                 questionId: run.meta.question_id,
               })
             }
+            onStartSweep={(run) =>
+              setSweepModalState({
+                open: true,
+                baselineRunId: run.spec.id,
+                questionId: run.meta.question_id,
+              })
+            }
           />
         )}
 
@@ -354,6 +447,13 @@ export function App() {
               setRunModalState({
                 open: true,
                 cloneFrom: run,
+                questionId: run.meta.question_id,
+              })
+            }
+            onStartSweep={(run) =>
+              setSweepModalState({
+                open: true,
+                baselineRunId: run.spec.id,
                 questionId: run.meta.question_id,
               })
             }
@@ -373,6 +473,13 @@ export function App() {
                 questionId: run.meta.question_id,
               })
             }
+            onStartSweep={(run) =>
+              setSweepModalState({
+                open: true,
+                baselineRunId: run.spec.id,
+                questionId: run.meta.question_id,
+              })
+            }
           />
         )}
 
@@ -385,6 +492,13 @@ export function App() {
               setRunModalState({
                 open: true,
                 cloneFrom: run,
+                questionId: run.meta.question_id,
+              })
+            }
+            onStartSweep={(run) =>
+              setSweepModalState({
+                open: true,
+                baselineRunId: run.spec.id,
                 questionId: run.meta.question_id,
               })
             }
@@ -420,6 +534,41 @@ export function App() {
             refreshAll();
             openQuestion(q.id);
           }}
+        />
+      )}
+
+      {sweepModalState.open && (
+        <SweepModal
+          runs={runs}
+          questions={questions}
+          defaultBaselineRunId={sweepModalState.baselineRunId}
+          defaultQuestionId={sweepModalState.questionId}
+          onClose={() => setSweepModalState({ open: false })}
+          onStarted={(sweep) => {
+            setSweepModalState({ open: false });
+            refreshAll();
+            setSelectedSweepId(sweep.id);
+            setPage("sweeps");
+          }}
+        />
+      )}
+
+      {reportModalQuestion && (
+        <QuestionReportModal
+          questionId={reportModalQuestion.id}
+          questionTitle={reportModalQuestion.title}
+          onClose={() => setReportModalQuestion(null)}
+        />
+      )}
+
+      {showImportModal && (
+        <ImportBundleModal
+          onClose={() => setShowImportModal(false)}
+          onImported={() => {
+            refreshAll();
+          }}
+          onOpenQuestion={openQuestion}
+          onOpenRun={openRun}
         />
       )}
 

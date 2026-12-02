@@ -87,7 +87,10 @@ def load_weights(path: Path, spec: dict, *, metadata: bool = False, fingerprint:
             raise ValueError("缺少模型权重")
         if type(ckpt.get("step")) is not int or ckpt["step"] < 0:
             raise ValueError("检查点步数无效")
-        if "run_id" in ckpt and ckpt["run_id"] != spec["id"]:
+        allowed_run_ids = {spec["id"]}
+        if spec.get("origin_id"):
+            allowed_run_ids.add(spec["origin_id"])
+        if "run_id" in ckpt and ckpt["run_id"] not in allowed_run_ids:
             raise ValueError("权重所属运行与当前训练记录不符")
         if "dataset_sha256" in ckpt and ckpt["dataset_sha256"] != spec["input"]["sha256"]:
             raise ValueError("权重的语料指纹与当前训练记录不符")

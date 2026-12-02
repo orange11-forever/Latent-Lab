@@ -18,6 +18,7 @@ export function CompareView({
   initialRunIds,
   onOpenRun,
   onCloneRun,
+  onStartSweep,
 }: {
   mode: InferenceBackend | "pytorch" | ExperimentMode;
   onChangeBackend?: (backend: InferenceBackend) => void;
@@ -25,6 +26,7 @@ export function CompareView({
   initialRunIds: string[];
   onOpenRun: (rid: string) => void;
   onCloneRun: (run: RunRecord) => void;
+  onStartSweep?: (run: RunRecord) => void;
 }) {
   const effectiveMode = mode === "pytorch" ? "pytorch-train" : mode;
   const external = effectiveMode === "ollama" || effectiveMode === "openai_compatible";
@@ -138,12 +140,34 @@ export function CompareView({
       <div className="card" style={{ marginBottom: 14 }}>
         <h3>
           <span>选择参与对照的运行（至少选 2 次，当前已选 {selectedIds.length} 次）</span>
-          {external && onChangeBackend && <label className="r mini">推理后端
-            <select value={effectiveMode} onChange={(e) => onChangeBackend(e.target.value as InferenceBackend)}>
-              <option value="ollama">Ollama</option>
-              <option value="openai_compatible">OpenAI 兼容</option>
-            </select>
-          </label>}
+          <span className="r">
+            {onStartSweep && candidates.length > 0 && (
+              <button
+                className="btn sm"
+                onClick={() => {
+                  const base =
+                    candidates.find((c) => c.spec.id === selectedIds[0]) ||
+                    candidates[0];
+                  if (base) onStartSweep(base);
+                }}
+                title="基于当前首项运行发起单变量多组扫参"
+              >
+                ⇄ 批量扫参
+              </button>
+            )}
+            {external && onChangeBackend && (
+              <label className="mini" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                推理后端
+                <select
+                  value={effectiveMode}
+                  onChange={(e) => onChangeBackend(e.target.value as InferenceBackend)}
+                >
+                  <option value="ollama">Ollama</option>
+                  <option value="openai_compatible">OpenAI 兼容</option>
+                </select>
+              </label>
+            )}
+          </span>
         </h3>
         {candidates.length < 2 ? (
           <div className="note info">
@@ -218,12 +242,14 @@ export function CompareView({
               cmp={cmp}
               onOpenRun={onOpenRun}
               onCloneRun={onCloneRun}
+              onStartSweep={onStartSweep}
             />
           ) : effectiveMode === "pytorch-probe" ? (
             <ProbeCompareBody
               cmp={cmp}
               onOpenRun={onOpenRun}
               onCloneRun={onCloneRun}
+              onStartSweep={onStartSweep}
             />
           ) : (
             <TorchCompareBody
@@ -232,6 +258,7 @@ export function CompareView({
               onChangeHeatRun={setHeatRunId}
               onOpenRun={onOpenRun}
               onCloneRun={onCloneRun}
+              onStartSweep={onStartSweep}
             />
           )}
         </>
@@ -244,10 +271,12 @@ function ConfigDiffTable({
   cmp,
   onOpenRun,
   onCloneRun,
+  onStartSweep,
 }: {
   cmp: CompareResult;
   onOpenRun: (rid: string) => void;
   onCloneRun: (r: RunRecord) => void;
+  onStartSweep?: (r: RunRecord) => void;
 }) {
   return (
     <table>
@@ -282,6 +311,16 @@ function ConfigDiffTable({
               >
                 克隆
               </button>
+              {onStartSweep && (
+                <button
+                  className="btn sm"
+                  style={{ marginLeft: 4 }}
+                  onClick={() => onStartSweep(r)}
+                  title="以此运行为基准发起单变量批量扫参"
+                >
+                  扫参
+                </button>
+              )}
             </th>
           ))}
         </tr>
@@ -308,10 +347,12 @@ function ProbeCompareBody({
   cmp,
   onOpenRun,
   onCloneRun,
+  onStartSweep,
 }: {
   cmp: CompareResult;
   onOpenRun: (rid: string) => void;
   onCloneRun: (r: RunRecord) => void;
+  onStartSweep?: (r: RunRecord) => void;
 }) {
   const [secondaryMetric, setSecondaryMetric] = useState<
     "sparsity" | "std" | "rms"
@@ -430,7 +471,7 @@ function ProbeCompareBody({
 
         <div className="card">
           <h3>单变量配置差异核对</h3>
-          <ConfigDiffTable cmp={cmp} onOpenRun={onOpenRun} onCloneRun={onCloneRun} />
+          <ConfigDiffTable cmp={cmp} onOpenRun={onOpenRun} onCloneRun={onCloneRun} onStartSweep={onStartSweep} />
           <table style={{ marginTop: 10 }}>
             <thead>
               <tr>
@@ -553,11 +594,12 @@ function ProbeCompareBody({
 }
 
 function ExternalCompareBody({
-  cmp, onOpenRun, onCloneRun,
+  cmp, onOpenRun, onCloneRun, onStartSweep,
 }: {
   cmp: CompareResult;
   onOpenRun: (rid: string) => void;
   onCloneRun: (r: RunRecord) => void;
+  onStartSweep?: (r: RunRecord) => void;
 }) {
   const native = cmp.comparison.source === "ollama";
   const axisLabels = cmp.runs.map((r) => r.spec.id);
@@ -602,7 +644,7 @@ function ExternalCompareBody({
       <div className="grid g2">
         <div className="card" style={{ overflowX: "auto" }}>
           <h3>配置差异</h3>
-          <ConfigDiffTable cmp={cmp} onOpenRun={onOpenRun} onCloneRun={onCloneRun} />
+          <ConfigDiffTable cmp={cmp} onOpenRun={onOpenRun} onCloneRun={onCloneRun} onStartSweep={onStartSweep} />
         </div>
         <div className="card">
           <h3>{native ? "最近一轮 · 服务端分段耗时" : "各轮中位数 · 客户端计时"}</h3>
@@ -664,12 +706,14 @@ function TorchCompareBody({
   onChangeHeatRun,
   onOpenRun,
   onCloneRun,
+  onStartSweep,
 }: {
   cmp: CompareResult;
   heatRunId: string;
   onChangeHeatRun: (rid: string) => void;
   onOpenRun: (rid: string) => void;
   onCloneRun: (r: RunRecord) => void;
+  onStartSweep?: (r: RunRecord) => void;
 }) {
   const lossSeries: any[] = [];
   cmp.runs.forEach((r, idx) => {
@@ -814,7 +858,7 @@ function TorchCompareBody({
         </div>
         <div className="card">
           <h3>配置差异核对</h3>
-          <ConfigDiffTable cmp={cmp} onOpenRun={onOpenRun} onCloneRun={onCloneRun} />
+          <ConfigDiffTable cmp={cmp} onOpenRun={onOpenRun} onCloneRun={onCloneRun} onStartSweep={onStartSweep} />
           <table style={{ marginTop: 10 }}>
             <thead>
               <tr>
