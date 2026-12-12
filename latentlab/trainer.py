@@ -10,16 +10,16 @@ from __future__ import annotations
 
 import hashlib
 import math
-import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from .checkpoints import MAX_INTERMEDIATE, replay_input, replay_steps, retire_weights, save_weights, training_corpus
 from .corpus import PRESETS, load_corpus
-from .store import TERMINAL, RunWriter, read_json, write_json
+from .experiments import TrainingExtrema, validation_plan
+from .jobs import ProcessManager, exclusive_worker
+from .store import RunWriter, read_json
 
 
 def torch_status() -> dict[str, Any]:
@@ -53,13 +53,6 @@ def torch_status() -> dict[str, Any]:
     return info
 
 
-def _training_split(token_count: int) -> int:
-    train_length = token_count * 9 // 10
-    if min(train_length, token_count - train_length) < 2:
-        raise ValueError("语料过短，训练集与验证集各自至少需要两个字符构成预测样本")
-    return train_length
-
-
 def build_training_spec(req: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
     """构建冻结的训练实验配置；若为自定义文本，同时返回文本内容供保存到运行目录。"""
     st = torch_status()
@@ -70,13 +63,15 @@ def build_training_spec(req: dict[str, Any]) -> tuple[dict[str, Any], str | None
     custom_text = req.get("custom_text")
     if custom_text is not None:
         custom_text = custom_text.replace("\r\n", "\n").replace("\r", "\n")
-    corpus = load_corpus(dataset_id, custom_text=custom_text, file_path=req.get("file_path"))
-    _training_split(corpus["chars"])
+    corpus = load_corpus(dataset_id, custom_text=custom_text, file_path=req.get("file_path"),
+                         data_split=req.get("data_split"))
 
     n_layer = int(req.get("n_layer", 4))
     n_head = int(req.get("n_head", 4))
     d_model = int(req.get("d_model", 128))
     dropout = float(req.get("dropout", 0.1))
+    if min(n_layer, n_head, d_model) < 1:
+        raise ValueError("层数、注意力头数和隐藏维度必须为正数")
     if d_model % n_head != 0:
         raise ValueError(f"d_model ({d_model}) 必须能被 n_head ({n_head}) 整除")
 
@@ -90,23 +85,35 @@ def build_training_spec(req: dict[str, Any]) -> tuple[dict[str, Any], str | None
     batch_size = int(req.get("batch_size", 64))
     block_size = int(req.get("block_size", 128))
     steps = int(req.get("steps", 600))
-    if steps < 1 or block_size < 1:
-        raise ValueError("训练步数与序列长度必须为正数")
+    if min(steps, block_size, batch_size) < 1:
+        raise ValueError("训练步数、序列长度和批大小必须为正数")
     weight_decay = float(req.get("weight_decay", 0.01))
     grad_clip = float(req.get("grad_clip", 0.0))
     if not all(math.isfinite(value) for value in (lr, weight_decay, grad_clip, dropout)):
         raise ValueError("学习率、权重衰减、梯度裁剪及 Dropout 必须为有限数值")
+    if min(lr, weight_decay, grad_clip) < 0 or not 0 <= dropout <= 1:
+        raise ValueError("学习率、权重衰减和梯度裁剪须非负，Dropout 须在 0 到 1 之间")
     seed = int(req.get("seed", 42))
+    validation_mode = req.get("validation_mode") or "fixed_v1"
+    if validation_mode not in {"fixed_v1", "legacy_v1"}:
+        raise ValueError("未知验证采样方式")
+    val_seed = int(req["val_seed"]) if req.get("val_seed") is not None else 20053
+    val_samples = int(req["val_samples"]) if req.get("val_samples") is not None else 128
+    if not 1 <= val_samples <= 4096:
+        raise ValueError("验证样本数需在 1 到 4096 之间")
 
     log_every = max(1, int(req.get("log_every", max(1, steps // 120))))
     val_every = max(10, int(req.get("val_every", max(20, steps // 12))))
     param_every = max(5, int(req.get("param_every", max(10, steps // 24))))
 
     requested_device = req.get("device") or ("cuda" if st.get("cuda_available") else "cpu")
+    if requested_device not in {"cpu", "cuda"}:
+        raise ValueError("设备只能为 cpu 或 cuda")
     if requested_device == "cuda" and not st.get("cuda_available"):
         requested_device = "cpu"
 
     spec = {
+        "experiment_version": 2,
         "source": "pytorch",
         "kind": "training",
         "model": {
@@ -122,12 +129,15 @@ def build_training_spec(req: dict[str, Any]) -> tuple[dict[str, Any], str | None
             "name": corpus["name"],
             "sha256": corpus["sha256"],
             "chars": corpus["chars"],
+            "data_split": corpus["data_split"],
+            "train_chars": corpus["train_chars"],
             "vocab_size": corpus["vocab_size"],
         },
         "config": {
             "lr": lr,
             "lr_schedule": lr_schedule,
             "batch_sampler": batch_sampler,
+            "validation_mode": validation_mode,
             "batch_size": batch_size,
             "block_size": block_size,
             "steps": steps,
@@ -155,74 +165,21 @@ def build_training_spec(req: dict[str, Any]) -> tuple[dict[str, Any], str | None
             "runtime": "PyTorch",
             "torch_version": st.get("torch_version"),
             "cuda_version": st.get("cuda_version"),
+            "requested_device": req.get("device"),
             "device": requested_device,
             "gpu_name": st.get("gpu_name") if requested_device == "cuda" else None,
         },
     }
+    if validation_mode == "fixed_v1":
+        spec["config"].update(val_seed=val_seed, val_samples=val_samples)
+        spec["capture"]["validation"] = validation_plan(spec)
     saved_text = corpus["text"] if dataset_id == "custom" else None
     return spec, saved_text
 
 
-class TrainingManager:
-    """管理独立训练子进程的生命周期与异常退出巡检。"""
-
-    def __init__(self, project_root: Path):
-        self.project_root = Path(project_root)
-        self._procs: dict[str, tuple[subprocess.Popen, Path, Any]] = {}
-        self._lock = threading.Lock()
-        threading.Thread(target=self._reaper, daemon=True).start()
-
-    def start(self, run_dir: Path, spec: dict[str, Any], custom_text: str | None = None) -> None:
-        run_dir = Path(run_dir)
-        if custom_text is not None:
-            (run_dir / "corpus.txt").write_bytes(custom_text.encode("utf-8"))
-        log_fp = open(run_dir / "stdout.log", "a", encoding="utf-8")
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "latentlab.trainer", str(run_dir)],
-            cwd=str(self.project_root),
-            stdout=log_fp,
-            stderr=subprocess.STDOUT,
-        )
-        with self._lock:
-            self._procs[spec["id"]] = (proc, run_dir, log_fp)
-
-    def cancel(self, rid: str, run_dir: Path) -> bool:
-        (Path(run_dir) / "cancel.flag").write_text("1", encoding="utf-8")
-        with self._lock:
-            entry = self._procs.get(rid)
-        if entry:
-            proc, _, _ = entry
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-            return True
-        st = read_json(Path(run_dir) / "status.json", {}) or {}
-        if st.get("status") not in TERMINAL:
-            st["status"] = "cancelled"
-            write_json(Path(run_dir) / "status.json", st)
-            return True
-        return False
-
-    def _reaper(self) -> None:
-        while True:
-            time.sleep(1.0)
-            with self._lock:
-                items = list(self._procs.items())
-            for rid, (proc, run_dir, log_fp) in items:
-                rc = proc.poll()
-                if rc is None:
-                    continue
-                log_fp.close()
-                with self._lock:
-                    self._procs.pop(rid, None)
-                st = read_json(run_dir / "status.json", {}) or {}
-                if st.get("status") not in TERMINAL:
-                    msg = f"训练进程异常退出（退出码 {rc}），已保留中断前采集的数据"
-                    w = RunWriter(run_dir)
-                    w.event({"type": "error", "t": 0.0, "message": msg})
-                    w.status("failed", error=msg, exit_code=rc)
-                    w.close()
+class TrainingManager(ProcessManager):
+    module = "latentlab.trainer"
+    label = "训练"
 
 
 # ==================== 子进程内部训练逻辑 ====================
@@ -244,6 +201,7 @@ def _metric(value: float, digits: int) -> float | None:
     return round(value, digits) if math.isfinite(value) else None
 
 
+@exclusive_worker
 def _run_subprocess(run_dir: Path) -> int:
     import torch  # noqa: PLC0415
     import torch.nn.functional as F  # noqa: PLC0415
@@ -260,16 +218,17 @@ def _run_subprocess(run_dir: Path) -> int:
     completed_steps = 0
 
     try:
-        w.status("running")
+        w.status("running", phase="training")
         cfg = spec["config"]
         cap = spec["capture"]
 
-        text = training_corpus(run_dir, spec)["text"]
+        corpus = training_corpus(run_dir, spec)
+        text = corpus["text"]
         chars = sorted(set(text))
         stoi = {ch: i for i, ch in enumerate(chars)}
         itos = {i: ch for i, ch in enumerate(chars)}
         data = torch.tensor([stoi[c] for c in text], dtype=torch.long)
-        split = _training_split(len(data))
+        split = corpus["train_chars"]
         train_data, val_data = data[:split], data[split:]
 
         device_str = spec["environment"].get("device") or "cpu"
@@ -292,29 +251,47 @@ def _run_subprocess(run_dir: Path) -> int:
 
         # 独立采样随机数生成器：保证同种子的不同实验每一步抽到完全相同的训练批次
         train_gen = torch.Generator(device="cpu").manual_seed(seed + 10007)
-        val_gen = torch.Generator(device="cpu").manual_seed(seed + 20011)
+        validation_mode = cfg.get("validation_mode", "legacy_v1")
+        validation_sha256 = None
 
-        def get_batch(source_data: torch.Tensor, gen: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
+        def draw_indices(source_data: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
             length = min(block_size, len(source_data) - 1)
             starts = len(source_data) - length
             if cfg.get("batch_sampler", "legacy_v02") == "legacy_v02":
                 # v0.2 omitted the last valid window. Preserve the seeded sequence on clone.
                 starts = max(1, starts - 1)
-            ix = torch.randint(0, starts, (batch_size,), generator=gen)
-            x = torch.stack([source_data[i : i + length] for i in ix]).to(device)
-            y = torch.stack([source_data[i + 1 : i + length + 1] for i in ix]).to(device)
-            return x, y
+            return torch.randint(0, starts, (batch_size,), generator=gen)
+
+        if validation_mode == "fixed_v1":
+            if not isinstance(cap.get("validation"), dict):
+                raise ValueError("缺少冻结验证窗口")
+            plan = validation_plan(spec, cap["validation"])
+            validation_sha256 = plan["sha256"]
+            val_seed = cfg["val_seed"]
+            val_indices = torch.tensor(plan["indices"], dtype=torch.long).split(16)
+        elif validation_mode == "legacy_v1":
+            val_seed = seed + 20011
+            val_gen = torch.Generator(device="cpu").manual_seed(val_seed)
+            val_indices = [draw_indices(val_data, val_gen) for _ in range(8)]
+        else:
+            raise ValueError("未知验证采样方式")
+        val_samples = sum(len(ix) for ix in val_indices)
+
+        def get_batch(source_data: torch.Tensor, ix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            length = min(block_size, len(source_data) - 1)
+            windows = source_data.unfold(0, length + 1, 1).index_select(0, ix).to(device)
+            return windows[:, :-1].contiguous(), windows[:, 1:].contiguous()
 
         @torch.no_grad()
         def eval_val_and_sample() -> tuple[float, str]:
             model.eval()
-            val_gen.manual_seed(seed + 20011)
-            losses = []
-            for _ in range(8):
-                vx, vy = get_batch(val_data, val_gen)
+            loss_sum = 0.
+            for ix in val_indices:
+                vx, vy = get_batch(val_data, ix)
                 _, vloss = model(vx, vy)
-                losses.append(float(vloss.item()))
-            mean_val = sum(losses) / len(losses)
+                # The last microbatch may be shorter.
+                loss_sum += float(vloss.item()) * len(ix)
+            mean_val = loss_sum / val_samples
 
             # 生成一段简短示例文本，直观展示当前参数下的输出状态
             sample_gen = torch.Generator(device=device.type).manual_seed(seed + 30013)
@@ -395,6 +372,7 @@ def _run_subprocess(run_dir: Path) -> int:
             w.event({
                 "type": "val", "step": step_num, "t": round(time.perf_counter() - t0, 3),
                 "val_loss": round(val_loss, 5), "sample": sample,
+                "val_samples": val_samples, "validation_sha256": validation_sha256,
             })
             return val_loss
 
@@ -418,6 +396,7 @@ def _run_subprocess(run_dir: Path) -> int:
         param_every = int(cap["param_every"])
         grad_clip = float(cfg.get("grad_clip") or 0.0)
         fault_inject = cfg.get("fault_inject")
+        extrema = TrainingExtrema()
 
         w.event({
             "type": "start",
@@ -427,6 +406,15 @@ def _run_subprocess(run_dir: Path) -> int:
             "layer_groups": group_names,
             "device": str(device),
             "vocab_size": len(chars),
+            "extrema_scope": "all_steps",
+            "resolved": {
+                "device": str(device), "dtype": str(next(model.parameters()).dtype).removeprefix("torch."),
+                "batch_sampler": cfg.get("batch_sampler", "legacy_v02"),
+                "data_split": corpus["data_split"], "validation_mode": validation_mode,
+                "val_seed": val_seed, "val_samples": val_samples, "val_every": val_every,
+                "validation_sha256": validation_sha256,
+                "validation_window": min(block_size, len(val_data) - 1),
+            },
         })
 
         init_val_loss = validate_at(0, None)
@@ -437,15 +425,16 @@ def _run_subprocess(run_dir: Path) -> int:
 
         for step in range(1, steps + 1):
             if (run_dir / "cancel.flag").exists():
-                w.event({"type": "error", "t": round(time.perf_counter() - t0, 3), "message": f"用户在第 {step} 步取消"})
-                w.status("cancelled", last_step=step)
+                w.event({"type": "error", "status": "cancelled", "t": round(time.perf_counter() - t0, 3),
+                         "message": f"用户在第 {step} 步取消"})
+                w.status("cancelled", last_step=completed_steps)
                 w.close()
                 return 0
 
             if fault_inject == "crash_midway" and step == max(2, steps // 2):
                 raise RuntimeError(f"故障演练：在第 {step} 步模拟运行中断")
 
-            xb, yb = get_batch(train_data, train_gen)
+            xb, yb = get_batch(train_data, draw_indices(train_data, train_gen))
             optimizer.zero_grad(set_to_none=True)
             _, loss = model(xb, yb)
             loss_val = float(loss.item())
@@ -499,18 +488,15 @@ def _run_subprocess(run_dir: Path) -> int:
                 save_snapshot("diverged", step, round(loss_val, 5), None)
                 diverged_saved = True
 
-            if step == 1 or step % log_every == 0 or step == steps:
-                w.event({
-                    "type": "step",
-                    "step": step,
-                    "t": round(time.perf_counter() - t0, 3),
-                    "loss": round(loss_val, 5),
-                    "grad_norm": round(total_grad, 5),
-                    "lr": applied_lr,
-                    "layers": layer_grads,
-                })
-            else:
-                w.event({"type": "lr", "step": step, "lr": applied_lr, "t": round(time.perf_counter() - t0, 3)})
+            # Keep the layer chart sparse while recording every scalar in the journal.
+            metrics = {"loss": round(loss_val, 5), "grad_norm": round(total_grad, 5)}
+            extrema.record(step, **metrics)
+            chart_point = step == 1 or step % log_every == 0 or step == steps
+            w.event({
+                "type": "step" if chart_point else "lr", "step": step,
+                "lr": applied_lr, "t": round(time.perf_counter() - t0, 3), **metrics,
+                **({"layers": layer_grads} if chart_point else {}),
+            })
 
             if step % param_every == 0 or step == steps:
                 with torch.no_grad():
@@ -547,7 +533,7 @@ def _run_subprocess(run_dir: Path) -> int:
                     save_snapshot("best", step, round(loss_val, 5), round(vloss, 5))
 
         save_snapshot("final", steps, round(loss_val, 5), round(vloss, 5))
-        w.status("done", last_step=steps)
+        w.status("done", last_step=steps, extrema=vars(extrema))
         w.close()
         return 0
     except Exception as e:  # noqa: BLE001

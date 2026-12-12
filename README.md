@@ -34,6 +34,13 @@
 
 ---
 
+## 实验结果如何核对
+
+- **按实际执行条件对照。** 探针分别记录请求与生效的精度、设备、分词输入摘要、截断和权重来源。字符快照固定使用 FP32。CPU 上的 HF 探针使用 FP32，扫参会过滤不可选的精度。旧记录缺少精度或权重证据时，页面会提示无法核实。
+- **新训练使用独立验证窗口。** 内置古诗文按篇目分组，算术语料按完整行分组。自定义文本继续按字符位置 90% / 10% 划分。默认验证种子为 20053，每次至多取 128 个不同窗口，起点和指纹随配置保存。更改训练批大小不改变验证样本。旧版克隆和扫参继续沿用原有拆分、采样与验证方式。
+- **区分全程统计和曲线采样。** 新训练逐步记录训练损失和裁剪前梯度范数，即使降低曲线采样频率，也能重算峰值与对应步数。旧实验的峰值仅代表已记录点。缺失验证损失时不会拿训练损失替代。
+- **结论草稿保存在当前窗口。** 自动刷新、切换问题和切换视图会保留编辑内容，关闭窗口或手动刷新前请点击“保存结论”。
+
 ## 观察什么
 
 ### 1. 推理时，模型跑得怎么样（多后端 · `v0.3`）
@@ -62,8 +69,8 @@
 - **明确解释边界**：界面固定提示——热力图展示的是权重数值分布，既不代表 Ollama 同名模型的内部状态，也不能单凭它断言模型为什么给出某个答案。
 
 ### 4. 只改一个条件扫过一组参数，并把实验完整打包带走（批量扫参与实验包归档 · `v0.4`）
-- **单变量批量串行扫参**：选定任意一次推理、探针或训练运行作为基准，自动锁定其余全部配置，仅让一个目标参数（如学习率 `lr`、梯度裁剪阈值、采样温度 `temperature` 等）依次取 2–12 组候选值**严格串行运行**，避免并发争抢 GPU 或推理服务导致耗时失真。
-- **参数敏感度汇总与稳定边界**：实时汇总绘制「参数值 → 主/次核心指标」双轴敏感度曲线，自动标红 `NaN` 发散或异常中断的失稳边界，并支持一键将全部扫参运行送入对照视图叠放曲线。
+- **单变量批量串行扫参**：选定任意一次推理、探针或训练运行作为基准，沿用基准配置，让一个目标参数（如学习率 `lr`、梯度裁剪阈值、采样温度 `temperature` 等）依次取 2–12 组候选值**串行运行**。手动任务与扫参共用一条工作区队列。完成的候选会逐个与基准核对，标出额外变化和缺失证据。
+- **参数敏感度汇总与稳定边界**：实时汇总绘制「参数值 → 主/次核心指标」双轴敏感度曲线，区分成功、取消和失败的候选，并支持一键将全部扫参运行送入对照视图叠放曲线。
 - **Markdown 研究报告与离线自包含实验包（`.zip`）**：支持一键预览、复制或下载结构化 `.md` 研究报告，以及导出包含问题、运行配置、事件流、可选权重/探针产物与 `SHA-256` 校验清单的自包含 `.zip` 实验包；导入时自动校验哈希与安全张量格式，遇编号冲突自动重映射并保留原始出处映射。
 
 ---
@@ -77,8 +84,8 @@
 3. **每张图都标明出处，采不到就留空**  
    每张卡片底部固定展示数据来源、模型版本摘要（如 Ollama `digest`）、语料 `SHA-256`、运行编号与随机种子。Ollama 不提供的内部张量（注意力、层激活）直接留空并注明原因。
 4. **自动核验单变量对照**  
-   对照视图自动比对参与运行的全部配置：仅 1 处业务参数不同时标记为 `✓ 单变量对照`；多处同时改动或存在冷/热启动差异时主动给出警告。
-5. **运行与查看隔离，崩溃也不丢数据**  
+   对照视图核对参与运行的业务参数和实际执行条件，单独提示冷/热启动、设备、验证窗口或曲线记录间隔的差异。
+5. **运行与查看隔离，保留已落盘数据**
    训练任务在独立子进程中执行，边跑边按行追加写入本地文件。即使训练中途出现 `NaN` 发散或异常中断，仪表盘仍能正常打开并对比中断前已采集的全部数据。
 
 ---
@@ -121,7 +128,9 @@ flowchart LR
     API --> UI["React + TypeScript + ECharts<br/>WebView2 桌面窗口 / 本地浏览器"]
 ```
 
-每次实验运行都是 `data/runs/` 下的一个自包含文件夹（**目录是唯一事实来源**，复制文件夹即可带走整次实验，删掉 `latentlab.db` 重启也会自动从文件夹完整恢复）：
+**运行目录保留实验原始记录。** SQLite 保存检索索引与版本化摘要。已完成的运行首次读取时生成摘要，后续列表请求复用摘要。配置、状态或事件文件变化后会重新计算。关闭所有实例后可从目录重建索引。问题、扫参和父训练可能位于其他目录，迁移整个工作区时请备份完整的 `data/`。
+
+同一数据目录的调度者在任务活动期间持有系统文件锁。其他实例仍可查看记录，提交或取消冲突任务会收到 HTTP 409。恢复时先核实子进程是否仍存活。长时间没有模型事件会标记进度延迟，加载中的任务可手动取消。
 
 ```text
 Latent-Lab/
@@ -129,16 +138,22 @@ Latent-Lab/
 │   ├── __main__.py        # 桌面窗口（pywebview）与本地服务启动入口
 │   ├── server.py          # FastAPI 路由与实时事件轮询 / SSE 流
 │   ├── store.py           # 运行目录读写、配置冻结、心跳检测与索引重建
+│   ├── workspace.py       # 工作区互斥与整包导入日志恢复
+│   ├── scheduler.py       # 手动运行、批量扫参与跨实例所有权
+│   ├── jobs.py            # PyTorch 训练与探针的进程管理
+│   ├── experiments.py     # 新旧配置迁移、冻结验证窗口、训练汇总
 │   ├── inference.py       # 后端注册、冻结配置、重复测量与取消
 │   ├── ollama.py          # Ollama 原生 NDJSON、预加载与分段耗时
 │   ├── openai_compatible.py # OpenAI 兼容的模型发现与 Chat Completions SSE
 │   ├── replay.py          # 训练快照索引、逐层权重与固定输入的注意力差异
 │   ├── probe.py           # PyTorch 独立推理探针（层激活、注意力矩阵与切片查询）
+│   ├── probe_tensors.py   # 分层写入、按需映射读取与旧 NPZ 兼容
 │   ├── trainer.py         # PyTorch 独立训练子进程与分层梯度/快照探针
 │   ├── corpus.py          # 内置训练语料与 SHA-256 校验
 │   ├── compare.py         # 单变量对照核验与跨链路防混规则
 │   ├── sweep.py           # 单变量批量串行扫参调度与参数敏感度指标汇总
-│   └── archive.py         # Markdown 研究报告生成与离线 .zip 实验包安全导入/导出
+│   ├── reports.py         # 完整 Markdown 报告与分享版指标摘要
+│   └── archive.py         # 离线 .zip 实验包校验、关联映射与导入/导出
 ├── frontend/              # React 18 + TypeScript + Vite + ECharts 前端源码
 ├── packaging/             # PyInstaller 独立可执行程序规范与 build_windows.ps1 打包脚本
 ├── tests/                 # 端到端自动化测试（单变量对照、扫参、归档校验、崩溃恢复、删库重开）
@@ -146,7 +161,7 @@ Latent-Lab/
 ├── start_latent_lab.bat   # Windows 一键启动脚本
 └── data/                  # 本地运行数据目录（自动生成，已加入 .gitignore）
     ├── questions/q-xxxx.json
-    ├── sweeps/sw-xxxx.json
+    ├── sweeps/sweep-xxxx.json
     ├── runs/run-xxxx/
     │   ├── spec.json      # 创建时冻结为只读的完整实验配置与环境信息
     │   ├── meta.json      # 所属问题、标签与备注
@@ -163,7 +178,7 @@ Latent-Lab/
 ### 环境要求
 - **操作系统**：Windows 10 / 11（自带 Edge WebView2 运行时即可打开原生桌面窗口）
 - **Python**：3.11+
-- **Node.js**：18+（仅构建前端时需要）
+- **Node.js** 20 及以上，推荐使用与 CI 一致的 22（构建前端和运行浏览器测试时需要）
 - **可选**：[Ollama](https://ollama.com/)（用于推理耗时观察，如 `ollama pull qwen3:4b`）、NVIDIA GPU（用于加速 PyTorch 训练，无 GPU 时自动回退至 CPU）
 
 ### 1. 克隆仓库并安装依赖
@@ -185,8 +200,8 @@ python -m venv .venv
 
 ```powershell
 cd frontend
-npm install
-npm run build
+npm.cmd ci
+npm.cmd run build
 cd ..
 ```
 
@@ -223,6 +238,12 @@ cd ..
    - 进入左侧 **「📉 训练曲线对照」**，在同一坐标系下叠加查看损失下降速度、震荡区间、对数梯度范数峰值与各层梯度热力图，并在问题页记下你的实验结论。
    - 在任一训练详情打开「训练演化回放」，固定第 0 步作基准，切换目标快照与注意力头。固定输入取训练语料开头至多 24 个字符，同时受模型上下文长度限制。每次新训练最多保留 12 个常规中间验证点，以及初始、最终、最佳和发散的关键权重。旧实验只回放仍有权重文件的步骤。
 
+### 访问本地服务
+
+桌面窗口和浏览器均使用同源 API。前端在写入前通过 `GET /api/session` 获取本次启动的会话令牌，随 `X-LatentLab-Session` 请求头发送。没有浏览器来源标记的本机脚本仍可使用 HTTP 接口。默认不开放跨源访问。开发时优先运行 `npm.cmd run dev` 并使用 Vite 的同源代理，确需跨源时可将允许的回环来源以逗号分隔写入 `LATENTLAB_DEV_ORIGINS`。不要把工作台代理到公网。
+
+`GET /api/health` 可快速检查服务就绪状态，无需等待外部推理服务。运行和扫参列表均支持 `limit`（1–1000）和 `offset`。实时详情可用 `/api/runs/{rid}/events?offset=...` 增量读取。
+
 ### 接入另一个推理服务
 
 在「新运行」的推理后端中选择「OpenAI 兼容服务」，输入运行中的服务地址并连接，然后从返回的模型列表中选择模型。地址随本地设置保存。例如，LM Studio 使用端口 1234 时可填写 `http://127.0.0.1:1234/v1`，本机 Ollama 的兼容入口通常为 `http://127.0.0.1:11434/v1`。[LM Studio 接口文档](https://lmstudio.ai/docs/developer/openai-compat) · [Ollama 兼容接口文档](https://docs.ollama.com/api/openai-compatibility)
@@ -232,14 +253,27 @@ cd ..
 ### 批量单变量扫参、实验包归档与独立打包（`v0.4`）
 
 1. **批量单变量扫参**：在任一运行详情页点击 `⇄ 单变量扫参`（或在左侧进入 `⇄ 批量扫参`），选择唯一要改变的参数并填入 2–12 组候选值。后台队列会严格串行跑完各组候选，实时更新 `参数值 → 核心指标` 敏感度汇总图，并支持一键进入对照视图叠放全部曲线。
-2. **实验报告与离线实验包（`.zip`）**：在「问题与实验」页点击 `↓ 导出报告 / 实验包`，可预览复制结构化 Markdown 报告，或勾选是否附带 `artifacts/` 权重与探针张量下载自包含 `.zip` 实验包；在顶部点击 `↑ 导入实验包` 即可校验 `SHA-256` 清单并无损恢复实验（编号冲突时自动分配新编号并记录映射）。
-3. **构建独立 Windows 可执行程序（`build_windows.ps1`）**：无需目标机器预先配置 Node.js 开发链，运行内置打包脚本即可自动完成前端构建与 PyInstaller 独立目录封装：
+2. **分享和备份。** “问题与实验”提供精简分享报告与完整报告。精简版移除题目、提示词、笔记、模型名、路径和冻结配置，仍包含运行编号与指标。完整 ZIP 可能含自定义语料、原始输入、生成结果、日志和关联扫参基准信息。取消附带权重只会去除 `artifacts/`，请先核对内容再分享。
+3. **导入与恢复。** 问题包保留所属扫参与运行，编号冲突时会更新本地关联。单次运行单独导入时默认不归类。只有原始权重、父训练和依赖均可用时才能直接重跑。导入中断后会在重开工作区时回滚未提交的批次。导入和导出的上限为 512 MiB 压缩包、1 GiB 展开数据、500 项和单条 JSON 16 MiB。超限时可按运行分别导出。哈希用于一致性核验，请单独确认来源。
+4. **探针存储。** 新注意力张量按层写入 `.npy` 文件，按头与 token 映射读取，另存每个位置的统计值。旧版 `.npz` 仍可查看，读取时需要解压相关数组。采集前的内存估算只覆盖要保存的张量，模型参数、临时计算和运行时仍会占用额外资源。
+
+### Windows 便携版
+
+GitHub 发布流程构建 CPU 便携版。解压后保留 `_internal` 并运行 `LatentLab.exe`。便携包附带[运行说明](packaging/PORTABLE.md)。需要 CUDA 时可按前面的源码安装方式使用支持显卡的 PyTorch。
+
+开发者可在 Windows x64、Python 3.13 的独立环境中复用验证过的依赖版本。以下命令从仓库根目录运行。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
+python -m venv .venv-portable
+$py = ".\.venv-portable\Scripts\python.exe"
+$c = "packaging\constraints-windows-cpu.txt"
+& $py -m pip install --no-deps torch --index-url https://download.pytorch.org/whl/cpu -c $c
+& $py -m pip install torch -r requirements.txt pyinstaller -c $c
+& $py -m pip check
+powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1 -Python $py
 ```
 
-产物默认输出至 `dist\LatentLab\LatentLab.exe`，双击即可启动本地桌面工作台。
+脚本生成 `dist\LatentLab-Windows-x64.zip` 前会启动打包后的程序，在临时工作区完成训练、探针和重开回放。Windows CUDA 12.8 开发环境的版本记录见 [cu128 约束文件](packaging/constraints-windows-cu128.txt)。复用该文件请将上例的 CPU 索引切换为 `https://download.pytorch.org/whl/cu128` 并更换约束文件。
 
 ---
 
@@ -248,7 +282,13 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 套件使用本地协议夹具测试 NDJSON / SSE 的预热、重复、取消与异常流，并运行真实的小型 PyTorch 训练和探针。回放用例核对分组权重差、指定头的注意力、逐步学习率，以及旧最佳快照被覆盖后的行为。测试还覆盖单变量对照、单变量串行扫参、离线 `.zip` 实验包篡改拦截与编号重映射、训练中断和 SQLite 索引重建。
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest --basetemp=.pytest_tmp -v
+.\.venv\Scripts\python.exe -m pytest -p no:cacheprovider --basetemp=.pytest_tmp -v
+cd frontend
+npm.cmd run build
+npx.cmd playwright install chromium
+npm.cmd run test:browser
+cd ..
+.\.venv\Scripts\python.exe packaging/smoke_windows.py
 ```
 
 ---

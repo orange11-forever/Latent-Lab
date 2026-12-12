@@ -35,9 +35,12 @@ def training_corpus(run_dir: Path, spec: dict) -> dict:
     corpus = load_corpus(
         source["dataset_id"],
         file_path=str(run_dir / "corpus.txt") if source["dataset_id"] == "custom" else None,
+        data_split=source.get("data_split", "legacy_v1"),
     )
     if corpus["sha256"] != source["sha256"]:
         raise ValueError("训练语料与运行冻结的 SHA-256 不符，无法确认字符词表和输入。")
+    if any(source[key] != corpus[key] for key in ("train_chars", "chars") if key in source):
+        raise ValueError("训练集和验证集的划分与冻结记录不符。")
     return corpus
 
 

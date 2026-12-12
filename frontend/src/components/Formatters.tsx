@@ -1,5 +1,17 @@
 import type { RunEvent, RunRecord } from "../types";
 
+export function gradientPeakLabel(summary: RunRecord["summary"]) {
+  const scope = summary.extrema_scope === "all_steps" ? "全程峰值" : "已记录点峰值";
+  return `梯度范数${scope}${summary.max_grad_norm_step == null ? "" : " · 第 " + summary.max_grad_norm_step + " 步"}`;
+}
+
+export function validationInfo({ spec, summary }: RunRecord) {
+  const every = summary.val_every ?? spec.capture.val_every;
+  const samples = summary.val_samples ?? spec.config.val_samples;
+  const mode = spec.config.validation_mode === "fixed_v1" ? "固定验证窗口" : "旧版验证";
+  return `${mode} · 每 ${every ?? "—"} 步 · 每次样本数 ${samples ?? "未知"} · 已验证 ${summary.val_count ?? "—"} 次`;
+}
+
 export function snapshotMeasurements(run: RunRecord, snapshots: RunEvent[], validations: RunEvent[]): RunEvent[] {
   if (run.spec.capture?.replay) return snapshots;
   // v0.2 copied initial validation loss into loss and best-ever validation loss into final.
@@ -42,11 +54,13 @@ export function SourceBadge({
 
 export function StatusBadge({ status, detail }: { status: string; detail?: string }) {
   const labels: Record<string, string> = {
+    pending: "等待中",
     queued: "排队中",
     running: "运行中",
     done: "已完成",
     failed: "失败",
     cancelled: "已取消",
+    skipped: "已跳过",
     stalled: "疑似卡住",
   };
   const txt = labels[status] || status;
@@ -102,6 +116,8 @@ export function ProvenanceBar({ run }: { run: RunRecord }) {
     const modelRef =
       s.model?.model_ref || s.model?.name || run.summary?.model?.name || "未知模型";
     const hashRaw =
+      run.summary?.resolved?.commit_hash ||
+      run.summary?.resolved?.fingerprint ||
       s.model?.commit_hash ||
       s.model?.fingerprint ||
       run.summary?.model?.commit_hash ||
@@ -114,10 +130,8 @@ export function ProvenanceBar({ run }: { run: RunRecord }) {
       s.capture?.attn_implementation ||
       s.model?.attn_implementation ||
       "eager";
-    const dtype =
-      run.summary?.model?.dtype || s.model?.dtype || s.config?.dtype || "auto";
-    const device =
-      run.summary?.model?.device || s.environment?.device || "cpu";
+    const dtype = run.summary?.resolved?.dtype ?? run.summary?.model?.dtype ?? "未知";
+    const device = run.summary?.resolved?.device ?? run.summary?.model?.device ?? "未知";
     const sourceType = s.model?.source_type ?? s.model?.model_source;
     const srcKind =
       sourceType === "local_dir"
@@ -143,7 +157,7 @@ export function ProvenanceBar({ run }: { run: RunRecord }) {
           {hashShort ? ` @ ${hashShort}` : ""} ({srcKind})
         </span>
         <span>
-          <b>采集</b> attn_implementation: {attnImpl} · {dtype}
+          <b>采集</b> {attnImpl} · 请求精度 {s.config?.dtype ?? "未知"} · 实际精度 {dtype}
         </span>
         <span>
           <b>运行编号</b> {s.id}
@@ -159,7 +173,7 @@ export function ProvenanceBar({ run }: { run: RunRecord }) {
   return (
     <div className="prov">
       <span>
-        <b>来源</b> PyTorch {s.environment?.torch_version || ""} · {s.environment?.device}
+        <b>来源</b> PyTorch {s.environment?.torch_version || ""} · {run.summary.resolved?.device ?? s.environment?.device}
         {s.environment?.gpu_name ? ` (${s.environment.gpu_name})` : ""}
       </span>
       <span>
@@ -168,6 +182,12 @@ export function ProvenanceBar({ run }: { run: RunRecord }) {
       <span>
         <b>语料</b> {s.input?.name} (sha {sha})
       </span>
+      <span>
+        <b>拆分</b> {s.input?.data_split ?? "旧版"} · <b>采样</b> {s.config.batch_sampler ?? "legacy_v02"}
+      </span>
+      {run.summary.resolved?.validation_sha256 && (
+        <span title={run.summary.resolved.validation_sha256}><b>验证窗口 SHA-256</b> {run.summary.resolved.validation_sha256.slice(0, 12)}</span>
+      )}
       <span>
         <b>运行编号</b> {s.id}
       </span>

@@ -36,8 +36,8 @@ def _wait_ready(url: str, timeout: float = 10.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            r = httpx.get(url + "/api/system/status", timeout=1.0)
-            if r.status_code == 200:
+            r = httpx.get(url + "/api/health", timeout=1.0, trust_env=False)
+            if r.status_code == 200 and r.json().get("ok") is True:
                 return True
         except Exception:  # noqa: BLE001
             time.sleep(0.15)
@@ -102,7 +102,10 @@ def main(argv: list[str] | None = None) -> None:
     server = uvicorn.Server(cfg)
     t = threading.Thread(target=server.run, daemon=True)
     t.start()
-    _wait_ready(url)
+    if not _wait_ready(url):
+        server.should_exit = True
+        t.join(timeout=5)
+        raise RuntimeError(f"工作台启动超时，请检查端口 {port} 是否可用")
 
     if not args.browser:
         try:
@@ -118,6 +121,7 @@ def main(argv: list[str] | None = None) -> None:
             )
             webview.start()
             server.should_exit = True
+            t.join()
             return
         except Exception as e:  # noqa: BLE001
             print(f"桌面窗口初始化回退至浏览器（{e}）")
@@ -129,6 +133,7 @@ def main(argv: list[str] | None = None) -> None:
             time.sleep(0.5)
     except KeyboardInterrupt:
         server.should_exit = True
+        t.join()
 
 
 if __name__ == "__main__":

@@ -18,9 +18,8 @@ import json
 import math
 import os
 import re
-import subprocess
+import shutil
 import sys
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -28,15 +27,16 @@ from typing import Any
 import numpy as np
 
 from .checkpoints import load_weights, training_corpus
+from .experiments import supported_probe_dtypes
+from .jobs import ProcessManager, exclusive_worker
+from .probe_tensors import (
+    EPISTEMIC_NOTICE, TENSOR_FILES, estimate_capture, read_attention_slice, read_probe_overview,
+    read_token_drilldown, save_tensors,
+)
 from .replay import archived_snapshot
-from .store import TERMINAL, RunWriter, read_json, write_json
+from .store import RunWriter, read_json, write_json
 
 DEFAULT_HF_ENDPOINT = "https://hf-mirror.com"
-EPISTEMIC_NOTICE = (
-    "注意力热力图与层激活仅展示本次 PyTorch 运行的内部数值分布："
-    "既不代表 Ollama 同名模型的内部状态，也不能单凭权重高低断言模型给出某答案的因果原因。"
-)
-
 PRESET_HF_MODELS: list[dict[str, str]] = [
     {
         "repo_id": "Qwen/Qwen3-0.6B",
@@ -100,10 +100,11 @@ def validate_local_model_dir(path_str: str) -> dict[str, Any]:
         raise ValueError(f"文件夹中未找到权重文件（.safetensors / .bin / .pt）：{p}")
 
     h = hashlib.sha256()
-    h.update(cfg_path.read_bytes())
-    for wf in weight_files:
-        st = wf.stat()
-        h.update(f"{wf.name}:{st.st_size};".encode("utf-8"))
+    # A metadata-only identity cannot distinguish two equally sized training results.
+    for path in [cfg_path, *weight_files, *sorted(p.glob("*.index.json"))]:
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").digest()
+        h.update(path.name.encode("utf-8") + b"\0" + digest)
 
     n_layer = cfg.get("num_hidden_layers") or cfg.get("n_layer") or cfg.get("num_layers")
     n_head = cfg.get("num_attention_heads") or cfg.get("n_head")
@@ -120,6 +121,8 @@ def validate_local_model_dir(path_str: str) -> dict[str, Any]:
         "vocab_size": cfg.get("vocab_size"),
         "weight_files": [w.name for w in weight_files],
         "fingerprint": h.hexdigest()[:16],
+        "sha256": h.hexdigest(),
+        "context_length": cfg.get("max_position_embeddings") or cfg.get("n_positions"),
     }
 
 
@@ -172,13 +175,21 @@ def build_probe_spec(
     max_new_tokens = int(req.get("max_new_tokens", 16))
     if max_new_tokens < 0 or max_new_tokens > 128:
         raise ValueError("max_new_tokens 需在 0 ~ 128 之间")
+    if max_new_tokens >= max_seq_len:
+        raise ValueError("max_new_tokens 必须小于 max_seq_len，至少保留一个输入 token")
 
     dtype = req.get("dtype") or "auto"
+    if dtype not in {"auto", "float32", "float16", "bfloat16"}:
+        raise ValueError("不支持的计算精度")
     seed = int(req.get("seed", 42))
     temperature = float(req.get("temperature", 0.0))
+    if not math.isfinite(temperature) or temperature < 0:
+        raise ValueError("温度需为非负有限数值")
     apply_chat_template = bool(req.get("apply_chat_template", False))
 
     requested_device = req.get("device") or ("cuda" if tst.get("cuda_available") else "cpu")
+    if requested_device not in {"cpu", "cuda"}:
+        raise ValueError("设备只能为 cpu 或 cuda")
     if requested_device == "cuda" and not tst.get("cuda_available"):
         requested_device = "cpu"
 
@@ -188,11 +199,15 @@ def build_probe_spec(
         if not tf_st.get("available"):
             raise RuntimeError(f"加载 HuggingFace 权重需要安装 transformers：{tf_st.get('error')}")
         local_info = validate_local_model_dir(req.get("model_ref") or "")
+        if req.get("model_sha256") and req["model_sha256"] != local_info["sha256"]:
+            raise ValueError("本地权重与基准运行的 SHA-256 指纹不符")
         model_info: dict[str, Any] = {
             "source_type": "local_dir",
             "name": local_info["name"],
             "model_ref": local_info["path"],
             "fingerprint": local_info["fingerprint"],
+            "sha256": local_info["sha256"],
+            "context_length": local_info["context_length"],
             "model_type": local_info["model_type"],
             "architectures": local_info["architectures"],
             "n_layer": local_info["num_hidden_layers"],
@@ -264,6 +279,8 @@ def build_probe_spec(
             "snapshot_step": step,
             "snapshot_path": str(snap_file.resolve()),
             "fingerprint": digest[:16],
+            "sha256": digest,
+            "context_length": parent_spec["config"]["block_size"],
             "arch": "CharTransformer",
             "n_layer": parent_spec["model"]["n_layer"],
             "n_head": parent_spec["model"]["n_head"],
@@ -275,6 +292,7 @@ def build_probe_spec(
         raise ValueError(f"未知的权重来源类型：{model_source}")
 
     return {
+        "experiment_version": 2,
         "source": "pytorch",
         "kind": "inference",
         "model": model_info,
@@ -293,7 +311,8 @@ def build_probe_spec(
         "capture": {
             "method": "PyTorch forward hooks + eager attention",
             "attn_implementation": "eager",
-            "artifacts": ["artifacts/probe_overview.json", "artifacts/probe_tensors.npz"],
+            "artifacts": ["artifacts/probe_overview.json", *(f"artifacts/{name}" for name in TENSOR_FILES)],
+            "tensor_format": "npy_v1",
             "epistemic_notice": EPISTEMIC_NOTICE,
         },
         "environment": {
@@ -301,172 +320,70 @@ def build_probe_spec(
             "torch_version": tst.get("torch_version"),
             "transformers_version": tf_st.get("version"),
             "cuda_version": tst.get("cuda_version"),
+            "requested_device": req.get("device"),
             "device": requested_device,
             "gpu_name": tst.get("gpu_name") if requested_device == "cuda" else None,
         },
     }
 
 
-class ProbeManager:
-    """管理独立 PyTorch 推理探针子进程的生命周期与异常退出巡检。"""
-
-    def __init__(self, project_root: Path):
-        self.project_root = Path(project_root)
-        self._procs: dict[str, tuple[subprocess.Popen, Path, Any]] = {}
-        self._lock = threading.Lock()
-        threading.Thread(target=self._reaper, daemon=True).start()
-
-    def start(self, run_dir: Path, spec: dict[str, Any]) -> None:
-        run_dir = Path(run_dir)
-        log_fp = open(run_dir / "stdout.log", "a", encoding="utf-8")
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "latentlab.probe", str(run_dir)],
-            cwd=str(self.project_root),
-            stdout=log_fp,
-            stderr=subprocess.STDOUT,
-        )
-        with self._lock:
-            self._procs[spec["id"]] = (proc, run_dir, log_fp)
-
-    def cancel(self, rid: str, run_dir: Path) -> bool:
-        (Path(run_dir) / "cancel.flag").write_text("1", encoding="utf-8")
-        with self._lock:
-            entry = self._procs.get(rid)
-        if entry:
-            proc, _, _ = entry
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-            return True
-        st = read_json(Path(run_dir) / "status.json", {}) or {}
-        if st.get("status") not in TERMINAL:
-            st["status"] = "cancelled"
-            write_json(Path(run_dir) / "status.json", st)
-            return True
-        return False
-
-    def _reaper(self) -> None:
-        while True:
-            time.sleep(0.5)
-            with self._lock:
-                items = list(self._procs.items())
-            for rid, (proc, run_dir, log_fp) in items:
-                rc = proc.poll()
-                if rc is None:
-                    continue
-                log_fp.close()
-                with self._lock:
-                    self._procs.pop(rid, None)
-                st = read_json(run_dir / "status.json", {}) or {}
-                if st.get("status") not in TERMINAL:
-                    tail = ""
-                    log_path = run_dir / "stdout.log"
-                    if log_path.exists():
-                        tail = log_path.read_text(encoding="utf-8", errors="replace")[-300:].strip()
-                    msg = f"推理探针子进程异常退出（退出码 {rc}）" + (f"：{tail}" if tail else "")
-                    w = RunWriter(run_dir)
-                    w.event({"type": "error", "t": 0.0, "message": msg})
-                    w.status("failed", error=msg, exit_code=rc)
-                    w.close()
+class ProbeManager(ProcessManager):
+    module = "latentlab.probe"
+    label = "推理探针"
 
 
-# ==================== 按需读取探针产物的切片查询函数 ====================
-
-
-def read_probe_overview(run_dir: Path) -> dict[str, Any]:
-    ov = read_json(Path(run_dir) / "artifacts" / "probe_overview.json")
-    if not ov:
-        raise FileNotFoundError("该运行尚未生成推理探针概览数据（可能仍在加载/采集中，或已失败）")
-    return ov
-
-
-def read_attention_slice(run_dir: Path, layer: int, head: int) -> dict[str, Any]:
-    ov = read_probe_overview(run_dir)
-    npz_path = Path(run_dir) / "artifacts" / "probe_tensors.npz"
-    if not npz_path.is_file():
-        raise FileNotFoundError("找不到注意力张量文件 probe_tensors.npz")
-
-    with np.load(npz_path) as data:
-        att = data["attention"]  # [n_layer, n_head, seq_len, seq_len]
-        n_layer, n_head, seq_len, _ = att.shape
-        if not (0 <= layer < n_layer):
-            raise ValueError(f"layer 越界：应在 0 ~ {n_layer - 1} 之间")
-        if not (0 <= head < n_head):
-            raise ValueError(f"head 越界：应在 0 ~ {n_head - 1} 之间")
-        mat = np.round(att[layer, head].astype(np.float32), 6).tolist()
-
-    return {
-        "layer": layer,
-        "head": head,
-        "n_layer": n_layer,
-        "n_head": n_head,
-        "seq_len": seq_len,
-        "tokens": ov["tokens"],
-        "head_stats": ov["head_summary"][layer][head],
-        "matrix": mat,
-        "epistemic_notice": EPISTEMIC_NOTICE,
-    }
-
-
-def read_token_drilldown(run_dir: Path, pos: int, layer: int | None = None) -> dict[str, Any]:
-    ov = read_probe_overview(run_dir)
-    npz_path = Path(run_dir) / "artifacts" / "probe_tensors.npz"
-    if not npz_path.is_file():
-        raise FileNotFoundError("找不到注意力张量文件 probe_tensors.npz")
-
-    tokens = ov["tokens"]
-    total_len = len(tokens)
-    if not (0 <= pos < total_len):
-        raise ValueError(f"token 位置越界：应在 0 ~ {total_len - 1} 之间")
-
-    with np.load(npz_path) as data:
-        att = data["attention"].astype(np.float32)  # [L, H, S, S]
-        tnorms = data["token_norms"].astype(np.float32)  # [L+1, S]
-
-    n_layer, n_head, _, _ = att.shape
-    sel_layer = n_layer - 1 if layer is None else layer
-    if not (0 <= sel_layer < n_layer):
-        raise ValueError(f"layer 越界：应在 0 ~ {n_layer - 1} 之间")
-
-    # 计算在查询位置 pos 上，每一层每个头的归一化注意力熵
-    denom = math.log(pos + 1) if pos > 0 else 1.0
-    pos_head_entropies: list[list[float]] = []
-    for li in range(n_layer):
-        row_h: list[float] = []
-        for hi in range(n_head):
-            p = np.clip(att[li, hi, pos, : pos + 1], 1e-12, 1.0)
-            ent = float(-np.sum(p * np.log(p)))
-            row_h.append(round(ent / denom if pos > 0 else 0.0, 4))
-        pos_head_entropies.append(row_h)
-
-    # 后续位置 q > pos 回看当前 token pos 的平均权重（按层）
-    incoming_by_layer: list[float] = []
-    for li in range(n_layer):
-        if pos < total_len - 1:
-            inc = float(att[li, :, pos + 1 :, pos].mean())
-        else:
-            inc = 0.0
-        incoming_by_layer.append(round(inc, 5))
-
-    # 选定层各注意力头从 pos 分配给 0..pos 的权重
-    heads_at_layer = np.round(att[sel_layer, :, pos, : pos + 1], 6).tolist()
-
-    return {
-        "pos": pos,
-        "token": tokens[pos],
-        "tokens_up_to_pos": tokens[: pos + 1],
-        "layer_norms": np.round(tnorms[:, pos], 4).tolist(),
-        "layer_labels": [item["name"] for item in ov["layer_activations"]],
-        "head_entropies_at_pos": pos_head_entropies,
-        "incoming_mass_by_layer": incoming_by_layer,
-        "selected_layer": sel_layer,
-        "heads_weights_at_layer": heads_at_layer,
-        "epistemic_notice": EPISTEMIC_NOTICE,
-    }
+class _ProbeCancelled(Exception):
+    pass
 
 
 # ==================== 子进程内部采集实现 ====================
+
+
+def _synchronized_time(device) -> float:
+    if device.type == "cuda":
+        import torch
+
+        torch.cuda.synchronize(device)
+    return time.perf_counter()
+
+
+def _prepare_probe(run_dir: Path, w: RunWriter, t0: float, cfg: dict, model: Any, prompt_ids: list[int],
+                   *, context: int, layers: int, heads: int, width: int, template: bool,
+                   fingerprint: str | None, commit_hash: str | None = None, dropped_chars: int = 0,
+                   template_available: bool = False
+                   ) -> tuple[list[int], dict]:
+    """Budget a complete sequence, reserve space for the prompt and record what actually ran."""
+    if (run_dir / "cancel.flag").exists():
+        raise _ProbeCancelled
+    if not prompt_ids or context < 1:
+        raise ValueError("缺少有效的输入 token 或模型上下文")
+    limit = min(int(cfg["max_seq_len"]), context)
+    max_new = min(int(cfg["max_new_tokens"]), limit - 1)
+    effective = prompt_ids[:limit - max_new]
+    parameter = next(model.parameters())
+    device = parameter.device
+    estimate = estimate_capture(layers, heads, width, len(effective) + max_new, parameter.element_size())
+    w.event({"type": "capture_estimate", "t": round(time.perf_counter() - t0, 3), **estimate})
+    if estimate["tensor_bytes"] > shutil.disk_usage(run_dir).free:
+        raise ValueError("磁盘剩余空间不足以保存本次探针张量，请减小序列上限")
+    if device.type == "cuda":
+        import torch
+
+        free, _ = torch.cuda.mem_get_info(device)
+        cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        if estimate["device_bytes"] > free + cached:
+            raise ValueError("可用显存不足以保存本次注意力与激活张量，请减小序列上限")
+    resolved = {
+        "dtype": str(parameter.dtype).removeprefix("torch."), "device": device.type,
+        "fingerprint": fingerprint, "commit_hash": commit_hash, "apply_chat_template": template,
+        "chat_template_available": template_available,
+        "original_prompt_tokens": len(prompt_ids), "prompt_tokens": len(effective),
+        "dropped_chars": dropped_chars, "truncated": len(effective) < len(prompt_ids),
+        "input_sha256": hashlib.sha256(json.dumps(effective, separators=(",", ":")).encode()).hexdigest(),
+        "max_seq_len": limit, "max_new_tokens": max_new,
+    }
+    w.status("running", phase="generating")
+    return effective, resolved
 
 
 def _compute_activation_stats(x_2d: np.ndarray, name: str, idx: int) -> dict[str, Any]:
@@ -482,35 +399,6 @@ def _compute_activation_stats(x_2d: np.ndarray, name: str, idx: int) -> dict[str
         "max_abs": round(float(np.max(np.abs(x_2d))), 4),
         "sparsity": round(float(np.mean(np.abs(x_2d) < 1e-3)), 4),
     }
-
-
-def _compute_head_summary(att_4d: np.ndarray) -> list[list[dict[str, float]]]:
-    """att_4d: [n_layer, n_head, seq_len, seq_len] float32."""
-    n_layer, n_head, seq_len, _ = att_4d.shape
-    summary: list[list[dict[str, float]]] = []
-    for li in range(n_layer):
-        l_list: list[dict[str, float]] = []
-        for hi in range(n_head):
-            mat = att_4d[li, hi]
-            ents = []
-            norm_ents = []
-            for q in range(1, seq_len):
-                p = np.clip(mat[q, : q + 1], 1e-12, 1.0)
-                ent = float(-np.sum(p * np.log(p)))
-                ents.append(ent)
-                norm_ents.append(ent / math.log(q + 1))
-            bos_mass = float(mat[:, 0].mean())
-            prev_mass = float(np.mean([mat[q, q - 1] for q in range(1, seq_len)])) if seq_len > 1 else 0.0
-            self_mass = float(np.mean(np.diag(mat)))
-            l_list.append({
-                "entropy": round(float(np.mean(ents)) if ents else 0.0, 4),
-                "norm_entropy": round(float(np.mean(norm_ents)) if norm_ents else 0.0, 4),
-                "bos_mass": round(bos_mass, 4),
-                "prev_mass": round(prev_mass, 4),
-                "self_mass": round(self_mass, 4),
-            })
-        summary.append(l_list)
-    return summary
 
 
 def _run_char_snapshot_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, t0: float) -> None:
@@ -541,7 +429,8 @@ def _run_char_snapshot_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, 
         raise ValueError("权重路径超出所选训练运行目录")
 
     t_load0 = time.perf_counter()
-    ckpt = load_weights(snap_path, parent_spec, fingerprint=mdl_info["fingerprint"])
+    identity = mdl_info.get("sha256") or mdl_info["fingerprint"]
+    ckpt = load_weights(snap_path, parent_spec, fingerprint=identity)
     if "snapshot_step" in mdl_info and ckpt["step"] != mdl_info["snapshot_step"]:
         raise ValueError("权重步数与冻结的快照来源不一致")
     chars = ckpt.get("chars") or sorted(set(training_corpus(parent_dir, parent_spec)["text"]))
@@ -563,7 +452,7 @@ def _run_char_snapshot_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, 
     model = CharTransformer.from_spec(parent_spec).to(device)
     model.restore_weights(ckpt["state_dict"])
     model.eval()
-    load_s = time.perf_counter() - t_load0
+    load_s = _synchronized_time(device) - t_load0
     params_count = sum(p.numel() for p in model.parameters())
 
     w.event({
@@ -582,9 +471,11 @@ def _run_char_snapshot_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, 
     if not prompt_ids:
         raise ValueError("提示词中的字符均不在该训练快照的词表内，请输入与训练语料同语种的字符")
 
-    max_limit = min(block_size, int(cfg["max_seq_len"]))
-    max_new = min(int(cfg["max_new_tokens"]), max(0, max_limit - 1))
-    prompt_ids = prompt_ids[: max_limit - max_new]
+    prompt_ids, resolved = _prepare_probe(
+        run_dir, w, t0, cfg, model, prompt_ids, context=block_size, layers=n_layer, heads=n_head,
+        width=d_model, template=False, fingerprint=identity, dropped_chars=len(raw_prompt) - len(prompt_ids),
+    )
+    max_new = resolved["max_new_tokens"]
     prompt_len = len(prompt_ids)
 
     torch.manual_seed(int(cfg["seed"]))
@@ -596,7 +487,7 @@ def _run_char_snapshot_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, 
         total_iters = max(1, max_new)
         for g_step in range(total_iters):
             if (run_dir / "cancel.flag").exists():
-                raise RuntimeError("用户已取消推理探针运行")
+                raise _ProbeCancelled
             x = torch.tensor([cur_ids[-block_size:]], dtype=torch.long, device=device)
             logits, _ = model(x)
             last_logits = logits[0, -1, :].float()
@@ -632,16 +523,15 @@ def _run_char_snapshot_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, 
             })
             w.event({"type": "chunk", "t": round(time.perf_counter() - t0, 3), "channel": "response", "text": nxt_txt})
 
-        gen_s = time.perf_counter() - t_gen0
+        gen_s = _synchronized_time(device) - t_gen0
 
         # 对完整序列做一次干净的前向采集，拿到全序列层激活与注意力矩阵
-        t_pf0 = time.perf_counter()
+        w.status("running", phase="capturing")
         full_x = torch.tensor([cur_ids], dtype=torch.long, device=device)
+        t_pf0 = _synchronized_time(device)
         _, states, atts = model.forward_with_states(full_x)
-        prefill_s = time.perf_counter() - t_pf0
-
-    att_np = np.stack([a[0].cpu().float().numpy() for a in atts], axis=0)  # [L, H, S, S]
-    states_np = [s[0].cpu().float().numpy() for s in states]  # (L+1) x [S, D]
+        t_capture = _synchronized_time(device)
+        prefill_s = t_capture - t_pf0
 
     tokens_meta = [
         {
@@ -658,29 +548,30 @@ def _run_char_snapshot_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, 
         spec=spec,
         w=w,
         t0=t0,
+        resolved=resolved,
+        t_capture=t_capture,
         model_resolved={
             "name": mdl_info["name"],
             "arch": "CharTransformer",
-            "fingerprint": mdl_info["fingerprint"],
+            "fingerprint": identity,
             "snapshot_step": ckpt.get("step"),
             "n_layer": n_layer,
             "n_head": n_head,
             "d_model": d_model,
             "params": params_count,
-            "dtype": "float32",
+            "dtype": resolved["dtype"],
             "device": str(device),
         },
         tokens_meta=tokens_meta,
         prompt_len=prompt_len,
         generated_text="".join(itos[i] for i in cur_ids[prompt_len:]),
-        states_np=states_np,
-        att_np=att_np,
+        states=[s[0] for s in states],
+        attentions=atts,
         step_predictions=step_predictions,
         timing={
             "load_s": round(load_s, 4),
-            "probe_forward_s": round(prefill_s, 4),
+            "probe_forward_s": round(prefill_s, 6),
             "generate_s": round(gen_s, 4),
-            "total_s": round(time.perf_counter() - t0, 4),
         },
     )
 
@@ -754,19 +645,13 @@ def _run_hf_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, t0: float) 
     device = torch.device(device_str)
 
     req_dtype = cfg.get("dtype") or "auto"
-    if req_dtype == "float32" or device.type == "cpu":
-        torch_dtype = torch.float32
-    elif req_dtype == "bfloat16":
-        if device.type == "cuda" and hasattr(torch.cuda, "is_bf16_supported") and not torch.cuda.is_bf16_supported():
-            torch_dtype = torch.float16
-        else:
-            torch_dtype = torch.bfloat16
-    else:
-        torch_dtype = torch.float16
+    choices = supported_probe_dtypes(spec)
+    selected_dtype = req_dtype if req_dtype in choices else ("float16" if "float16" in choices else "float32")
+    torch_dtype = getattr(torch, selected_dtype)
 
     model_ref = mdl_info["model_ref"]
     sig_params = inspect.signature(PreTrainedModel.from_pretrained).parameters
-    dtype_key = "dtype" if "dtype" in sig_params else "torch_dtype"
+    dtype_key = "torch_dtype" if "torch_dtype" in sig_params else "dtype"
 
     load_kwargs: dict[str, Any] = {
         "attn_implementation": "eager",
@@ -775,22 +660,36 @@ def _run_hf_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, t0: float) 
     }
     tok_kwargs: dict[str, Any] = {"trust_remote_code": False}
 
-    if mdl_info["source_type"] == "local_dir":
+    t_load0 = time.perf_counter()
+    local = mdl_info["source_type"] == "local_dir"
+    identity = None
+    commit_hash = None
+    if local:
+        identity = validate_local_model_dir(model_ref)["sha256"]
+        if mdl_info.get("sha256") and identity != mdl_info["sha256"]:
+            raise ValueError("本地权重已变更，与冻结的 SHA-256 指纹不符")
         load_kwargs["local_files_only"] = True
         tok_kwargs["local_files_only"] = True
     else:
-        if mdl_info.get("revision"):
-            load_kwargs["revision"] = mdl_info["revision"]
-            tok_kwargs["revision"] = mdl_info["revision"]
+        # Transformers may drop _commit_hash when constructing the model. Resolve the
+        # branch once via the Hub snapshot, before either weights or tokenizer are read.
+        from huggingface_hub import hf_hub_download
+
+        offline = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in {"true", "1", "on", "yes"}
+        revision = mdl_info.get("revision") or "main"
+        path = Path(hf_hub_download(
+            repo_id=model_ref, filename="config.json", revision=revision, cache_dir=mdl_info.get("cache_dir"),
+            endpoint=mdl_info.get("hf_endpoint"), local_files_only=offline,
+        ))
+        # Do not resolve symlinks. The blob filename identifies the config, not the model.
+        snapshot = path.parent.name if path.parent.parent.name == "snapshots" else revision
+        if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", snapshot):
+            commit_hash = identity = snapshot.lower()
+        load_kwargs.update(revision=commit_hash or revision, local_files_only=offline)
+        tok_kwargs.update(revision=commit_hash or revision, local_files_only=offline)
         if mdl_info.get("cache_dir"):
             load_kwargs["cache_dir"] = mdl_info["cache_dir"]
             tok_kwargs["cache_dir"] = mdl_info["cache_dir"]
-
-    t_load0 = time.perf_counter()
-    tokenizer = AutoTokenizer.from_pretrained(model_ref, **tok_kwargs)
-    if getattr(tokenizer, "pad_token_id", None) is None and getattr(tokenizer, "eos_token_id", None) is not None:
-        eos_val = tokenizer.eos_token_id
-        tokenizer.pad_token_id = eos_val[0] if isinstance(eos_val, (list, tuple)) else eos_val
 
     try:
         model = AutoModelForCausalLM.from_pretrained(model_ref, **load_kwargs)
@@ -800,6 +699,11 @@ def _run_hf_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, t0: float) 
         load_kwargs[alt_key] = torch_dtype
         model = AutoModelForCausalLM.from_pretrained(model_ref, **load_kwargs)
 
+    tokenizer = AutoTokenizer.from_pretrained(model_ref, **tok_kwargs)
+    if getattr(tokenizer, "pad_token_id", None) is None and getattr(tokenizer, "eos_token_id", None) is not None:
+        eos_val = tokenizer.eos_token_id
+        tokenizer.pad_token_id = eos_val[0] if isinstance(eos_val, (list, tuple)) else eos_val
+
     if hasattr(model, "set_attn_implementation"):
         try:
             model.set_attn_implementation("eager")
@@ -808,14 +712,13 @@ def _run_hf_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, t0: float) 
 
     model.to(device)
     model.eval()
-    load_s = time.perf_counter() - t_load0
+    load_s = _synchronized_time(device) - t_load0
 
     layers = _find_transformer_layers(model)
     n_layer = len(layers)
     d_model = int(getattr(model.config, "hidden_size", None) or getattr(model.config, "n_embd", 0))
     n_head_cfg = int(getattr(model.config, "num_attention_heads", None) or getattr(model.config, "n_head", 0))
     params_count = sum(p.numel() for p in model.parameters())
-    commit_hash = getattr(model.config, "_commit_hash", None) or mdl_info.get("fingerprint")
 
     w.event({
         "type": "loaded",
@@ -830,7 +733,9 @@ def _run_hf_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, t0: float) 
     })
 
     prompt_text = inp["prompt"]
-    if inp.get("apply_chat_template") and getattr(tokenizer, "chat_template", None):
+    template_available = bool(getattr(tokenizer, "chat_template", None))
+    template_applied = bool(inp.get("apply_chat_template") and template_available)
+    if template_applied:
         encoded = tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt_text}],
             tokenize=True,
@@ -847,10 +752,14 @@ def _run_hf_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, t0: float) 
     if not prompt_ids:
         raise ValueError("分词后 token 序列为空")
 
-    max_limit = int(cfg["max_seq_len"])
-    max_new = int(cfg["max_new_tokens"])
-    if len(prompt_ids) + max_new > max_limit:
-        prompt_ids = prompt_ids[: max(1, max_limit - max_new)]
+    context = int(getattr(model.config, "max_position_embeddings", None)
+                  or getattr(model.config, "n_positions", None) or cfg["max_seq_len"])
+    prompt_ids, resolved = _prepare_probe(
+        run_dir, w, t0, cfg, model, prompt_ids, context=context, layers=n_layer, heads=n_head_cfg,
+        width=d_model, template=template_applied, fingerprint=identity, commit_hash=commit_hash,
+        template_available=template_available,
+    )
+    max_new = resolved["max_new_tokens"]
     prompt_len = len(prompt_ids)
 
     raw_eos = getattr(tokenizer, "eos_token_id", None)
@@ -870,7 +779,7 @@ def _run_hf_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, t0: float) 
         total_iters = max(1, max_new)
         for g_step in range(total_iters):
             if (run_dir / "cancel.flag").exists():
-                raise RuntimeError("用户已取消推理探针运行")
+                raise _ProbeCancelled
             inp_tensor = torch.tensor([cur_ids], dtype=torch.long, device=device)
             attn_mask = torch.ones_like(inp_tensor)
             out = model(
@@ -916,10 +825,11 @@ def _run_hf_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, t0: float) 
             if nxt_id in eos_ids:
                 break
 
-        gen_s = time.perf_counter() - t_gen0
+        gen_s = _synchronized_time(device) - t_gen0
 
         # 对完整序列执行一次挂载 forward hook + output_attentions=True 的精确采集
-        hook_states: list[np.ndarray] = []
+        w.status("running", phase="capturing")
+        hook_states: list[torch.Tensor] = []
         handles = []
 
         def make_hook():
@@ -931,41 +841,42 @@ def _run_hf_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, t0: float) 
                 else:
                     h = output
                 arr = h[0] if h.ndim == 3 else h
-                hook_states.append(arr.detach().float().cpu().numpy())
+                # Keep device references until the synchronized forward timer has stopped.
+                hook_states.append(arr.detach())
             return _fn
 
         for layer_mod in layers:
             handles.append(layer_mod.register_forward_hook(make_hook()))
 
-        t_pf0 = time.perf_counter()
         full_inp = torch.tensor([cur_ids], dtype=torch.long, device=device)
         full_mask = torch.ones_like(full_inp)
-        probe_out = model(
-            input_ids=full_inp,
-            attention_mask=full_mask,
-            use_cache=False,
-            output_attentions=True,
-            output_hidden_states=True,
-        )
-        prefill_s = time.perf_counter() - t_pf0
-
-        for h in handles:
-            h.remove()
+        try:
+            t_pf0 = _synchronized_time(device)
+            probe_out = model(
+                input_ids=full_inp,
+                attention_mask=full_mask,
+                use_cache=False,
+                output_attentions=True,
+                output_hidden_states=True,
+            )
+            t_capture = _synchronized_time(device)
+            prefill_s = t_capture - t_pf0
+        finally:
+            for h in handles:
+                h.remove()
 
     if not probe_out.attentions:
         raise RuntimeError("模型未返回注意力张量（请确认架构支持 eager attention）")
 
-    att_list = [a[0].detach().float().cpu().numpy() for a in probe_out.attentions]
-    att_np = np.nan_to_num(np.stack(att_list, axis=0), nan=0.0, posinf=0.0, neginf=0.0)
-    actual_n_layer = int(att_np.shape[0])
-    actual_n_head = int(att_np.shape[1])
+    actual_n_layer = len(probe_out.attentions)
+    actual_n_head = int(probe_out.attentions[0].shape[1])
 
     # hidden_states[0] 为词向量+位置输入表征，其后与每层 forward hook 输出对齐
-    emb_np = probe_out.hidden_states[0][0].detach().float().cpu().numpy()
+    embedding = probe_out.hidden_states[0][0]
     if len(hook_states) == actual_n_layer:
-        states_np = [emb_np] + hook_states
+        states = [embedding] + hook_states
     else:
-        states_np = [hs[0].detach().float().cpu().numpy() for hs in probe_out.hidden_states[: actual_n_layer + 1]]
+        states = [hs[0] for hs in probe_out.hidden_states[: actual_n_layer + 1]]
 
     tokens_meta = _decode_tokens_cleanly(tokenizer, cur_ids, prompt_len)
     gen_text = _safe_decode(tokenizer, cur_ids[prompt_len:], skip_special_tokens=False) if len(cur_ids) > prompt_len else ""
@@ -975,29 +886,30 @@ def _run_hf_probe(run_dir: Path, spec: dict[str, Any], w: RunWriter, t0: float) 
         spec=spec,
         w=w,
         t0=t0,
+        resolved=resolved,
+        t_capture=t_capture,
         model_resolved={
             "name": mdl_info["name"],
             "arch": (getattr(model.config, "architectures", None) or [type(model).__name__])[0],
             "commit_hash": commit_hash,
-            "fingerprint": mdl_info.get("fingerprint") or commit_hash,
+            "fingerprint": identity,
             "n_layer": actual_n_layer,
             "n_head": actual_n_head,
-            "d_model": int(emb_np.shape[-1]),
+            "d_model": int(embedding.shape[-1]),
             "params": params_count,
-            "dtype": str(torch_dtype).replace("torch.", ""),
+            "dtype": resolved["dtype"],
             "device": str(device),
         },
         tokens_meta=tokens_meta,
         prompt_len=prompt_len,
         generated_text=gen_text,
-        states_np=states_np,
-        att_np=att_np,
+        states=states,
+        attentions=probe_out.attentions,
         step_predictions=step_predictions,
         timing={
             "load_s": round(load_s, 4),
-            "probe_forward_s": round(prefill_s, 4),
+            "probe_forward_s": round(prefill_s, 6),
             "generate_s": round(gen_s, 4),
-            "total_s": round(time.perf_counter() - t0, 4),
         },
     )
 
@@ -1008,40 +920,51 @@ def _write_probe_outputs(
     spec: dict[str, Any],
     w: RunWriter,
     t0: float,
+    t_capture: float,
+    resolved: dict[str, Any],
     model_resolved: dict[str, Any],
     tokens_meta: list[dict[str, Any]],
     prompt_len: int,
     generated_text: str,
-    states_np: list[np.ndarray],
-    att_np: np.ndarray,
+    states: list,
+    attentions: Any,
     step_predictions: list[dict[str, Any]],
     timing: dict[str, float],
 ) -> None:
     layer_activations: list[dict[str, Any]] = []
     token_norms_list: list[np.ndarray] = []
 
-    for idx, st_arr in enumerate(states_np):
+    for idx, state in enumerate(states):
+        st_arr = state.detach().cpu().float().numpy()
+        if not np.isfinite(st_arr).all():
+            raise ValueError(f"第 {idx} 层激活含有无效数值")
         lname = "embed" if idx == 0 else f"L{idx - 1}"
         layer_activations.append(_compute_activation_stats(st_arr, lname, idx))
         token_norms_list.append(np.linalg.norm(st_arr, axis=-1))
 
     token_norms_np = np.stack(token_norms_list, axis=0).astype(np.float32)  # [L+1, S]
-    head_summary = _compute_head_summary(att_np)
 
     art_dir = run_dir / "artifacts"
     art_dir.mkdir(parents=True, exist_ok=True)
 
-    np.savez_compressed(
-        art_dir / "probe_tensors.npz",
-        attention=att_np.astype(np.float16),
-        token_norms=token_norms_np,
-    )
+    def cpu_layers():
+        for attention in attentions:
+            if (run_dir / "cancel.flag").exists():
+                raise _ProbeCancelled
+            yield attention[0].detach().cpu().float().numpy()
+
+    shape = (model_resolved["n_layer"], model_resolved["n_head"], len(tokens_meta))
+    head_summary, tensor_bytes = save_tensors(art_dir, cpu_layers(), shape, token_norms_np)
+    end = time.perf_counter()
+    timing.update(capture_s=round(end - t_capture, 6), total_s=round(end - t0, 6))
 
     overview = {
         "run_id": spec["id"],
         "source": "pytorch",
         "kind": "inference",
         "model": model_resolved,
+        "resolved": resolved, "tensor_bytes": tensor_bytes, "tensor_format": "npy_v1",
+        "timing_method": "cuda_synchronized" if resolved["device"] == "cuda" else "perf_counter",
         "prompt_len": prompt_len,
         "total_len": len(tokens_meta),
         "generated_len": len(tokens_meta) - prompt_len,
@@ -1060,6 +983,7 @@ def _write_probe_outputs(
         "type": "final",
         "t": round(time.perf_counter() - t0, 3),
         "stats": {
+            "resolved": resolved, "capture_s": timing["capture_s"], "tensor_bytes": tensor_bytes,
             "n_layer": model_resolved["n_layer"],
             "n_head": model_resolved["n_head"],
             "d_model": model_resolved["d_model"],
@@ -1078,6 +1002,7 @@ def _write_probe_outputs(
     w.status("done")
 
 
+@exclusive_worker
 def _run_subprocess(run_dir: Path) -> int:
     w = RunWriter(run_dir)
     spec = read_json(run_dir / "spec.json")
@@ -1088,13 +1013,19 @@ def _run_subprocess(run_dir: Path) -> int:
 
     t0 = time.perf_counter()
     try:
-        w.status("running")
+        w.status("running", phase="loading")
         w.event({"type": "start", "t": 0.0, "wall": time.time()})
         src_type = (spec.get("model") or {}).get("source_type")
         if src_type == "char_snapshot":
             _run_char_snapshot_probe(run_dir, spec, w, t0)
         else:
             _run_hf_probe(run_dir, spec, w, t0)
+        w.close()
+        return 0
+    except _ProbeCancelled:
+        w.event({"type": "error", "status": "cancelled", "message": "用户取消",
+                 "t": round(time.perf_counter() - t0, 3)})
+        w.status("cancelled")
         w.close()
         return 0
     except Exception as e:  # noqa: BLE001

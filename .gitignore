@@ -1,5 +1,6 @@
 # Virtual environments & dependencies
 .venv/
+.venv-portable/
 frontend/node_modules/
 
 # Built frontend assets (rebuilt via npm run build)

@@ -2,11 +2,11 @@
 
 规则：
 1. 叠图要求后端和任务一致，并核对外部服务地址。
-2. 自动提取两次或多次运行的配置差异：
+2. 对照训练配置和探针实测条件，缺少执行证据时明确标为无法核实：
    - 仅 1 处业务变量不同 → 单变量对照（✓）
    - 0 处不同 → 重复实验
    - 多于 1 处不同 → 多变量警告（⚠）
-3. 环境条件差异（如 Ollama 冷启动 vs 热启动、计算设备不同）单独列出提醒。
+3. 设备变化会影响实际计算，另列环境差异提醒。
 """
 
 from __future__ import annotations
@@ -49,22 +49,25 @@ PYTORCH_TRAIN_FIELDS: list[tuple[str, str, Any]] = [
     ("config.weight_decay", "权重衰减 (weight_decay)", lambda s: (s.get("config") or {}).get("weight_decay")),
     ("config.grad_clip", "梯度裁剪 (grad_clip)", lambda s: (s.get("config") or {}).get("grad_clip")),
     ("config.seed", "随机种子 (seed)", lambda s: (s.get("config") or {}).get("seed")),
+    ("input.data_split", "语料划分", lambda s: s["input"].get("data_split", "legacy_v1")),
+    ("config.validation_mode", "验证窗口采样", lambda s: s["config"].get("validation_mode", "legacy_v1")),
+    ("config.val_seed", "验证种子", lambda s: s["config"].get("val_seed")),
+    ("config.val_samples", "每次验证样本数", lambda s: s["config"].get("val_samples")),
+    ("capture.val_every", "验证间隔（步）", lambda s: (s.get("capture") or {}).get("val_every")),
 ]
 
 PYTORCH_PROBE_FIELDS: list[tuple[str, str, Any]] = [
     ("model.name", "模型名称", lambda s: (s.get("model") or {}).get("name")),
     ("model.source_type", "权重来源类型", lambda s: (s.get("model") or {}).get("source_type")),
-    (
-        "model.fingerprint",
-        "权重版本指纹",
-        lambda s: (s.get("model") or {}).get("fingerprint") or (s.get("model") or {}).get("revision") or "未知",
-    ),
+    ("model.fingerprint", "实际权重指纹", lambda s: s["resolved"].get("fingerprint")),
     ("input.prompt", "提示词", lambda s: _short_prompt((s.get("input") or {}).get("prompt", ""))),
-    ("input.apply_chat_template", "对话模板 (chat_template)", lambda s: bool((s.get("input") or {}).get("apply_chat_template"))),
-    ("config.max_new_tokens", "生成步数 (max_new_tokens)", lambda s: (s.get("config") or {}).get("max_new_tokens")),
+    ("input.apply_chat_template", "实际应用对话模板", lambda s: s["resolved"].get("apply_chat_template")),
+    ("config.max_seq_len", "有效序列上限 (max_seq_len)", lambda s: s["resolved"].get("max_seq_len")),
+    ("config.max_new_tokens", "有效生成上限 (max_new_tokens)", lambda s: s["resolved"].get("max_new_tokens")),
     ("config.temperature", "温度 (temperature)", lambda s: (s.get("config") or {}).get("temperature")),
-    ("config.dtype", "计算精度 (dtype)", lambda s: (s.get("config") or {}).get("dtype")),
+    ("config.dtype", "实际计算精度 (dtype)", lambda s: s["resolved"].get("dtype")),
     ("config.seed", "随机种子 (seed)", lambda s: (s.get("config") or {}).get("seed")),
+    ("resolved.input_sha256", "有效输入 SHA-256", lambda s: s["resolved"].get("input_sha256")),
 ]
 
 
@@ -77,6 +80,31 @@ def _short_prompt(p: str) -> str:
 
 def _raw_prompt(s: dict) -> str:
     return (s.get("input") or {}).get("prompt", "")
+
+
+def _conditions(run: dict) -> dict:
+    """Construct a comparison view without modifying either the request or the summary."""
+    spec = run["spec"]
+    resolved = (run.get("summary") or {}).get("resolved") or {}
+    if spec["kind"] == "training":
+        config = dict(spec.get("config") or {})
+        if config.get("validation_mode", "legacy_v1") == "legacy_v1":
+            # Earlier workers drew eight validation batches with a training-dependent seed.
+            if type(config.get("seed")) is int:
+                config["val_seed"] = config["seed"] + 20011
+            if type(config.get("batch_size")) is int:
+                config["val_samples"] = config["batch_size"] * 8
+        for key in ("val_seed", "val_samples", "validation_mode", "batch_sampler"):
+            if key in resolved:
+                config[key] = resolved[key]
+        return {**spec, "config": config, "input": spec.get("input") or {}, "resolved": resolved}
+    config = dict(spec.get("config") or {})
+    if resolved.get("max_new_tokens") == 0:
+        config["temperature"] = None
+    if not config.get("temperature") or config["temperature"] <= 1.e-5:
+        # Greedy decoding and a logits-only probe never sample from a seeded distribution.
+        config["seed"] = None
+    return {**spec, "config": config, "resolved": resolved}
 
 
 def compare_runs(runs: list[dict]) -> dict[str, Any]:
@@ -106,6 +134,9 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
 
     source = next(iter(sources))
     kind = next(iter(kinds))
+    probe = source == "pytorch" and kind == "inference"
+    if source == "pytorch":
+        runs = [{**run, "spec": _conditions(run)} for run in runs]
     if source != "pytorch":
         fields = EXTERNAL_FIELDS + (OLLAMA_FIELDS if source == "ollama" else [])
         options = {key for run in runs for key in (run["spec"]["config"].get("options") or {})}
@@ -120,12 +151,26 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     changed_labels: list[str] = []
     changed_keys: list[str] = []
+    env_warnings: list[str] = []
+    unverified = False
+    precision_unchanged = False
+    if probe:
+        required = ("device", "dtype", "fingerprint", "input_sha256", "apply_chat_template",
+                    "prompt_tokens", "truncated", "max_seq_len", "max_new_tokens")
+        unverified = any(r["spec"]["resolved"].get(k) is None for r in runs for k in required)
 
     for key, label, getter in fields:
         vals = {r["spec"]["id"]: getter(r["spec"]) for r in runs}
-        if key == "input.prompt":
+        if key == "model.name" and probe:
+            # Imported character snapshots can be renumbered without changing the weights.
+            weights = {r["spec"]["resolved"].get("fingerprint") for r in runs}
+            diff = len(set(vals.values())) > 1 and (None in weights or len(weights) > 1)
+        elif key == "input.prompt":
             raw_vals = {_raw_prompt(r["spec"]) for r in runs}
             diff = len(raw_vals) > 1
+            if diff and probe and not unverified and len({r["spec"]["resolved"]["input_sha256"] for r in runs}) == 1:
+                diff = False
+                env_warnings.append("提示词原文有差异，但实际送入模型的 token 序列相同。")
         elif key == "input.dataset":
             inputs = [r["spec"].get("input") or {} for r in runs]
             diff = len({inp.get("sha256") or inp.get("dataset_id") or inp.get("name") for inp in inputs}) > 1
@@ -134,16 +179,56 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
             raw_vals = {v for v in vals.values()}
             model_names = {(r["spec"].get("model") or {}).get("name") for r in runs}
             diff = len(raw_vals) > 1 and len(model_names) == 1
+        elif key == "resolved.input_sha256":
+            # A different prompt or length limit normally entails a different input digest.
+            # Only count it independently when the change has no recorded explanation.
+            causes = {"input.prompt", "input.apply_chat_template", "config.max_seq_len", "config.max_new_tokens",
+                      "model.name", "model.source_type", "model.fingerprint"}
+            diff = len(set(vals.values())) > 1 and causes.isdisjoint(changed_keys)
         else:
             first = next(iter(vals.values()))
             diff = any(value != first for value in vals.values())
+        if probe and None in vals.values():
+            diff = False
 
         rows.append({"key": key, "label": label, "values": vals, "changed": diff})
         if diff:
             changed_keys.append(key)
             changed_labels.append(label)
 
-    env_warnings: list[str] = []
+    def context(key: str, label: str, values: dict) -> bool:
+        changed = len(set(values.values())) > 1
+        rows.append({"key": key, "label": label, "values": values, "changed": changed, "is_env": True})
+        return changed
+
+    if probe:
+        specs = {run["spec"]["id"]: run["spec"] for run in runs}
+        for key, label in (("prompt_tokens", "实际输入 token 数"), ("truncated", "输入被截断")):
+            context(f"resolved.{key}", label, {rid: s["resolved"].get(key) for rid, s in specs.items()})
+        for section, key, label in (
+            ("config", "dtype", "请求精度"), ("input", "apply_chat_template", "请求应用对话模板"),
+            ("config", "max_seq_len", "请求序列上限"), ("config", "max_new_tokens", "请求生成上限"),
+        ):
+            requested = {rid: (s.get(section) or {}).get(key) for rid, s in specs.items()}
+            if any(requested[rid] != s["resolved"].get(key) for rid, s in specs.items()):
+                differs = context(f"requested.{key}", label, requested)
+                if differs and f"{section}.{key}" not in changed_keys and not unverified:
+                    if key == "dtype":
+                        precision_unchanged = True
+                    env_warnings.append(f"{label}不同，实际生效值相同。")
+    elif source == "pytorch":
+        for key, label in (("log_every", "曲线记录间隔"), ("param_every", "参数统计间隔")):
+            values = {r["spec"]["id"]: (r["spec"].get("capture") or {}).get(key) for r in runs}
+            if context(f"capture.{key}", label, values):
+                env_warnings.append(f"{label}不同，请按相同步数核对采样点。")
+        hashes = {r["spec"]["id"]: r["spec"]["resolved"].get("validation_sha256")
+                  or ((r["spec"].get("capture") or {}).get("validation") or {}).get("sha256") for r in runs}
+        if context("resolved.validation_sha256", "验证窗口 SHA-256", hashes):
+            env_warnings.append("验证窗口或可核验的样本记录不同，验证损失需结合各自的样本解释。")
+            causes = {"config.block_size", "input.dataset", "input.data_split", "config.validation_mode",
+                      "config.val_seed", "config.val_samples"}
+            if causes.isdisjoint(changed_keys):
+                unverified = True
     if endpoints:
         rows.append({"key": "env.base_url", "label": "服务地址", "values": endpoints,
                      "changed": len(set(endpoints.values())) > 1, "is_env": True})
@@ -164,7 +249,8 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
         if len(set(loaded_flags.values())) > 1:
             env_warnings.append("实验开始前的模型驻留状态有差异。对照首轮耗时时，请结合自动预热设置和实际加载耗时。")
     elif source == "pytorch":
-        devs = {r["spec"]["id"]: (r["spec"].get("environment") or {}).get("device", "未知") for r in runs}
+        devs = {r["spec"]["id"]: r["spec"]["resolved"].get("device")
+                or (r["spec"].get("environment") or {}).get("device", "未知") for r in runs}
         rows.append({
             "key": "env.device",
             "label": "计算设备",
@@ -173,20 +259,28 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
             "is_env": True,
         })
         if len(set(devs.values())) > 1:
+            if all(r["spec"]["resolved"].get("device") for r in runs):
+                changed_keys.append("env.device")
+                changed_labels.append("计算设备")
             if kind == "inference":
                 env_warnings.append("不同运行使用了不同的计算设备，加载与前向耗时不可直接比较，但同精度下层激活与注意力分布仍可对照。")
             else:
                 env_warnings.append("不同运行使用了不同的计算设备，耗时速度不可直接比较，但步级损失与梯度曲线仍可对照。")
 
-    if len(changed_keys) == 1:
+    if unverified:
+        status = "unverified"
+        msg = "无法核实单变量条件。部分运行缺少实际执行证据，或验证样本与记录不一致。"
+    elif len(changed_keys) == 1:
         status = "single_variable"
         msg = f"单变量对照：仅改变了「{changed_labels[0]}」，其余条件保持一致。"
     elif len(changed_keys) == 0:
         status = "identical"
-        msg = "重复实验：所有受控配置完全一致，可用于检验结果稳定性。"
+        msg = "重复实验，未发现生效条件的差异。"
     else:
         status = "multi_variable"
         msg = f"注意：同时改动了 {len(changed_keys)} 项条件（{'、'.join(changed_labels)}），这不是严格的单变量对照。"
+    if precision_unchanged:
+        msg = "请求的精度不同，实际计算精度未变化。" + msg
 
     return {
         "same_source": True,
@@ -200,3 +294,28 @@ def compare_runs(runs: list[dict]) -> dict[str, Any]:
         "rows": rows,
         "env_warnings": env_warnings,
     }
+
+
+def sweep_baseline(store, sweep: dict) -> dict | None:
+    if sweep.get("baseline_run_id"):
+        try:
+            return store.get_run(sweep["baseline_run_id"])
+        except KeyError:
+            pass
+    frozen = sweep.get("baseline_spec")
+    if isinstance(frozen, dict) and frozen.get("source") and frozen.get("kind"):
+        # A foreign baseline ID can collide with one of the local candidate IDs.
+        return {"spec": {**frozen, "id": "origin-baseline"}, "summary": sweep.get("baseline_summary") or {},
+                "status": sweep.get("baseline_status") or {"status": "done"}}
+    return None
+
+
+def compare_sweep(baseline: dict | None, runs: list[dict], variable: str) -> dict:
+    if not baseline or not runs or (baseline.get("status") or {}).get("status", "done") != "done":
+        return {"control_status": "unverified", "changed_keys": [],
+                "control_message": "缺少基准记录或成功候选，无法核实单变量条件。"}
+    diff = compare_runs([baseline, *runs])
+    expected = variable.replace("options.", "config.", 1)
+    if diff["control_status"] == "single_variable" and diff["changed_keys"] != [expected]:
+        diff.update(control_status="unverified", control_message="实测差异与指定变量不符，无法核实单变量条件。")
+    return {k: diff[k] for k in ("control_status", "control_message", "changed_keys")}

@@ -90,15 +90,57 @@ PRESETS: dict[str, dict[str, str]] = {
 }
 
 
-def load_corpus(dataset_id: str, custom_text: str | None = None, file_path: str | None = None) -> dict:
-    """返回 {'id', 'name', 'text', 'sha256', 'chars', 'vocab_size'}。"""
+def _grouped_corpus(dataset_id: str) -> tuple[str, int]:
+    """Keep every copy of a work or math problem on only one side of the split."""
+    rng = random.Random(20261212)
     if dataset_id == "classical_cn":
+        works: list[str] = []
+        for line in CLASSICAL_CN_BASE.splitlines():
+            # 赤壁赋 spans two paragraphs in the source.
+            if line.startswith("客亦知夫水与月乎"):
+                works[-1] += "\n" + line
+            else:
+                works.append(line)
+        repeats = 8
+    else:
+        works = _build_math_seq_corpus().splitlines()
+        repeats = 1
+
+    groups = list(dict.fromkeys(works))
+    held_out = set(rng.sample(groups, max(1, len(groups) // 10)))
+
+    def expand(validation: bool) -> str:
+        part = [work for work in works if (work in held_out) == validation]
+        blocks: list[str] = []
+        for _ in range(repeats):
+            if repeats > 1:
+                rng.shuffle(part)
+            blocks.extend(part)
+        return "\n".join(blocks)
+
+    train = expand(False) + "\n"
+    return train + expand(True), len(train)
+
+
+def load_corpus(dataset_id: str, custom_text: str | None = None, file_path: str | None = None,
+                *, data_split: str | None = None) -> dict:
+    """Materialize both splits in a single reproducible text, recording their boundary."""
+    data_split = data_split or ("grouped_v1" if dataset_id in PRESETS else "legacy_v1")
+    if data_split not in {"legacy_v1", "grouped_v1"}:
+        raise ValueError("未知语料划分方式")
+    split = None
+    if dataset_id in PRESETS and data_split == "grouped_v1":
+        text, split = _grouped_corpus(dataset_id)
+        name = PRESETS[dataset_id]["name"]
+    elif dataset_id == "classical_cn":
         text = _build_classical_corpus()
         name = PRESETS["classical_cn"]["name"]
     elif dataset_id == "math_seq":
         text = _build_math_seq_corpus()
         name = PRESETS["math_seq"]["name"]
     elif dataset_id == "custom":
+        if data_split != "legacy_v1":
+            raise ValueError("自定义文本使用按字符位置划分的训练集和验证集")
         if file_path:
             p = Path(file_path)
             text = p.read_text(encoding="utf-8")
@@ -113,10 +155,16 @@ def load_corpus(dataset_id: str, custom_text: str | None = None, file_path: str 
 
     sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
     vocab = sorted(set(text))
+    if split is None:
+        split = len(text) * 9 // 10
+    if min(split, len(text) - split) < 2:
+        raise ValueError("语料过短，训练集与验证集各自至少需要两个字符构成预测样本")
     return {
         "id": dataset_id,
         "name": name,
         "text": text,
+        "data_split": data_split,
+        "train_chars": split,
         "sha256": sha,
         "chars": len(text),
         "vocab_size": len(vocab),

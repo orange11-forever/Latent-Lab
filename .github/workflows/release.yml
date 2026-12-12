@@ -30,18 +30,21 @@ jobs:
           npm ci
           npm run build
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           cache: "pip"
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            packaging/constraints-windows-cpu.txt
 
       - name: Install Python dependencies, CPU PyTorch & PyInstaller
         run: |
           python -m pip install --upgrade pip
-          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -r requirements.txt pyinstaller
+          python -m pip install --no-deps torch --index-url https://download.pytorch.org/whl/cpu -c packaging/constraints-windows-cpu.txt
+          python -m pip install torch -r requirements.txt pyinstaller -c packaging/constraints-windows-cpu.txt
+          python -m pip check
 
       - name: Run full test suite
         env:
@@ -52,21 +55,12 @@ jobs:
         shell: pwsh
         run: |
           python -m PyInstaller --noconfirm --clean packaging/latentlab.spec
-          if (Test-Path "README.md") {
-            Copy-Item "README.md" -Destination "dist/LatentLab/" -Force
-          }
-          Get-ChildItem -Path "." -Filter "start_latent_lab*" -File -ErrorAction SilentlyContinue | ForEach-Object {
-            Copy-Item $_.FullName -Destination "dist/LatentLab/" -Force
-          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "packaging/PORTABLE.md" -Destination "dist/LatentLab/README.md" -Force
 
-      - name: Smoke-test frozen child worker dispatch
+      - name: Exercise frozen server, training, probe and replay after restart
         shell: pwsh
-        run: |
-          $exe = Resolve-Path "dist/LatentLab/LatentLab.exe"
-          $proc = Start-Process -FilePath $exe -ArgumentList @("-m", "latentlab.trainer") -Wait -PassThru
-          if ($proc.ExitCode -ne 2) {
-            throw "Expected worker usage exit code 2, got $($proc.ExitCode)"
-          }
+        run: python packaging/smoke_windows.py --exe dist/LatentLab/LatentLab.exe
 
       - name: Archive LatentLab-Windows-x64.zip
         shell: pwsh

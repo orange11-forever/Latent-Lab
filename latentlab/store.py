@@ -22,12 +22,17 @@ import sqlite3
 import statistics
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .experiments import summarize_training
+from .workspace import WorkspaceLock, recover_imports, staged_import
+
 STALL_SECONDS = 60
 TERMINAL = {"done", "failed", "cancelled"}
+SUMMARY_VERSION = 2
 
 
 def now_iso() -> str:
@@ -54,10 +59,18 @@ def write_json(path: Path, data: Any) -> None:
 
 
 def read_json(path: Path, default: Any = None) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return default
+    deadline = time.monotonic() + 1.5
+    while True:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            return default
+        except PermissionError as exc:
+            # A concurrent ReplaceFile/MoveFileEx may momentarily deny a new reader.
+            if (os.name != "nt" or getattr(exc, "winerror", None) not in (None, 5, 32, 33)
+                    or time.monotonic() >= deadline):
+                raise
+            time.sleep(0.02)
 
 
 def read_event_file(path: Path, offset: int = 0) -> tuple[list[dict], int]:
@@ -117,16 +130,27 @@ class RunWriter:
 
 class Store:
     def __init__(self, data_dir: Path):
-        self.root = Path(data_dir)
+        self.root = Path(data_dir).resolve()
         self.runs_dir = self.root / "runs"
         self.q_dir = self.root / "questions"
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.q_dir.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        self.db = sqlite3.connect(self.root / "latentlab.db", check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
-        self._init_db()
-        self.rebuild_index()
+        self._lock = self.workspace_lock = WorkspaceLock(self.root)
+        with self._lock:
+            recover_imports(self.root)
+            self.db = sqlite3.connect(self.root / "latentlab.db", check_same_thread=False)
+            self.db.row_factory = sqlite3.Row
+            self._init_db()
+            self.rebuild_index()
+
+    def close(self) -> None:
+        with self._lock:
+            self.db.close()
+
+    @contextmanager
+    def import_batch(self):
+        with self._lock, staged_import(self.root, self.rebuild_index, write_json) as stage:
+            yield stage
 
     # ---------- index ----------
     def _init_db(self) -> None:
@@ -138,11 +162,15 @@ class Store:
             CREATE TABLE IF NOT EXISTS runs(
               id TEXT PRIMARY KEY, seq INTEGER, question_id TEXT, source TEXT, kind TEXT,
               label TEXT, model TEXT, created_at TEXT);
+            CREATE INDEX IF NOT EXISTS runs_by_question ON runs(question_id, seq DESC);
+            CREATE INDEX IF NOT EXISTS runs_by_sequence ON runs(seq DESC);
+            CREATE TABLE IF NOT EXISTS summaries(
+              id TEXT PRIMARY KEY, stamp TEXT NOT NULL, payload TEXT NOT NULL);
             """
         )
 
     def rebuild_index(self) -> None:
-        with self._lock:
+        with self._lock, self.db:
             self.db.execute("DELETE FROM questions")
             self.db.execute("DELETE FROM runs")
             for f in self.q_dir.glob("q-*.json"):
@@ -153,7 +181,7 @@ class Store:
                 spec = read_json(d / "spec.json")
                 if spec:
                     self._index_run(spec, read_json(d / "meta.json", {}) or {})
-            self.db.commit()
+            self.db.execute("DELETE FROM summaries WHERE id NOT IN (SELECT id FROM runs)")
 
     def _index_question(self, q: dict) -> None:
         self.db.execute(
@@ -186,6 +214,8 @@ class Store:
         return q
 
     def update_question(self, qid: str, fields: dict) -> dict:
+        if not re.fullmatch(r"q-[0-9]+", qid):
+            raise KeyError(qid)
         with self._lock:
             path = self.q_dir / f"{qid}.json"
             q = read_json(path)
@@ -201,14 +231,18 @@ class Store:
         return q
 
     def get_question(self, qid: str) -> dict | None:
-        return read_json(self.q_dir / f"{qid}.json")
+        if not re.fullmatch(r"q-[0-9]+", qid):
+            return None
+        with self._lock:
+            return read_json(self.q_dir / f"{qid}.json")
 
     def list_questions(self) -> list[dict]:
-        rows = self.db.execute(
-            """SELECT q.*, COUNT(r.id) AS run_count, GROUP_CONCAT(DISTINCT r.source) AS sources
-               FROM questions q LEFT JOIN runs r ON r.question_id = q.id
-               GROUP BY q.id ORDER BY q.updated_at DESC"""
-        ).fetchall()
+        with self._lock:
+            rows = self.db.execute(
+                """SELECT q.*, COUNT(r.id) AS run_count, GROUP_CONCAT(DISTINCT r.source) AS sources
+                   FROM questions q LEFT JOIN runs r ON r.question_id = q.id
+                   GROUP BY q.id ORDER BY q.updated_at DESC"""
+            ).fetchall()
         return [dict(r) for r in rows]
 
     # ---------- runs ----------
@@ -217,7 +251,7 @@ class Store:
             rid, seq = self._next_id("run", self.runs_dir, "run-*")
             d = self.runs_dir / rid
             (d / "artifacts").mkdir(parents=True)
-            spec = {"id": rid, "seq": seq, "created_at": now_iso(), **spec}
+            spec = {**spec, "id": rid, "seq": seq, "created_at": now_iso()}
             write_json(d / "spec.json", spec)
             os.chmod(d / "spec.json", 0o444)  # 冻结：配置创建后只读
             write_json(d / "meta.json", meta)
@@ -231,8 +265,9 @@ class Store:
         if not re.fullmatch(r"run-\d+", rid):
             raise KeyError(rid)
         d = self.runs_dir / rid
-        if not d.is_dir():
-            raise KeyError(rid)
+        with self._lock:
+            if not d.is_dir():
+                raise KeyError(rid)
         return d
 
     def update_meta(self, rid: str, fields: dict) -> dict:
@@ -259,6 +294,10 @@ class Store:
             idle = time.time() - last
             st["idle_seconds"] = round(idle, 1)
             if idle > STALL_SECONDS:
+                from .jobs import worker_alive
+                if worker_alive(d):
+                    st.update(worker_alive=True, progress_delayed=True)
+                    return st
                 st["status"] = "stalled"
                 st["stall_reason"] = f"已经 {int(idle)} 秒没有新进展"
         return st
@@ -270,28 +309,53 @@ class Store:
         return self.read_events(rid, 0)[0]
 
     def get_run(self, rid: str, with_summary: bool = True) -> dict:
+        with self._lock, self.db:
+            return self._read_run(rid, with_summary)
+
+    def _read_run(self, rid: str, with_summary: bool) -> dict:
         d = self.run_dir(rid)
-        out = {
-            "spec": read_json(d / "spec.json"),
-            "meta": read_json(d / "meta.json", {}) or {},
-            "status": self.status(rid),
-        }
-        if with_summary:
-            out["summary"] = summarize(out["spec"], self.all_events(rid))
+        spec = read_json(d / "spec.json")
+        if not spec:
+            raise KeyError(rid)
+        out = {"spec": spec, "meta": read_json(d / "meta.json", {}) or {}, "status": self.status(rid)}
+        if not with_summary:
+            return out
+        if out["status"].get("status") not in TERMINAL:
+            out["summary"] = summarize(spec, self.all_events(rid))
+            return out
+        # Terminal journals are immutable in normal use. Invalidate on repair,
+        # replacement, schema change, or a late final event.
+        stamp = str(SUMMARY_VERSION)
+        for name in ("spec.json", "events.jsonl", "status.json"):
+            st = (d / name).stat()
+            stamp += f":{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+        cached = self.db.execute("SELECT payload FROM summaries WHERE id=? AND stamp=?", (rid, stamp)).fetchone()
+        if cached:
+            try:
+                out["summary"] = json.loads(cached[0])
+                return out
+            except json.JSONDecodeError:
+                pass
+        out["summary"] = summarize(spec, self.all_events(rid))
+        self.db.execute("INSERT OR REPLACE INTO summaries VALUES(?,?,?)",
+                        (rid, stamp, json.dumps(out["summary"], ensure_ascii=False)))
         return out
 
-    def list_runs(self, question_id: str | None = None) -> list[dict]:
-        if question_id:
-            rows = self.db.execute("SELECT id FROM runs WHERE question_id=? ORDER BY seq DESC", (question_id,))
-        else:
-            rows = self.db.execute("SELECT id FROM runs ORDER BY seq DESC")
-        out = []
-        for r in rows.fetchall():
-            try:
-                out.append(self.get_run(r["id"]))
-            except KeyError:
-                continue
-        return out
+    def list_runs(self, question_id: str | None = None, *, source: str | None = None,
+                  kind: str | None = None, limit: int | None = None, offset: int = 0) -> list[dict]:
+        filters = {"question_id": question_id, "source": source, "kind": kind}
+        where = " AND ".join(f"{key}=?" for key, value in filters.items() if value) or "1"
+        args = [value for value in filters.values() if value]
+        with self._lock, self.db:
+            ids = self.db.execute(f"SELECT id FROM runs WHERE {where} ORDER BY seq DESC LIMIT ? OFFSET ?",
+                                  (*args, limit if limit is not None else -1, offset)).fetchall()
+            out = []
+            for row in ids:
+                try:
+                    out.append(self._read_run(row["id"], True))
+                except KeyError:
+                    continue
+            return out
 
 
 # ---------- summaries ----------
@@ -300,7 +364,7 @@ def summarize(spec: dict, events: list[dict]) -> dict:
         return summarize_inference(spec["source"], events)
     if spec.get("kind") == "inference":
         return summarize_probe(events)
-    return summarize_training(events)
+    return summarize_training(events, spec)
 
 
 def summarize_probe(events: list[dict]) -> dict:
@@ -310,6 +374,9 @@ def summarize_probe(events: list[dict]) -> dict:
     st = (final or {}).get("stats") or {}
     err = next((e for e in reversed(events) if e.get("type") == "error"), None)
     return {
+        "resolved": st.get("resolved"),
+        "capture_s": st.get("capture_s"),
+        "tensor_bytes": st.get("tensor_bytes"),
         "n_layer": st.get("n_layer", loaded.get("n_layer")),
         "n_head": st.get("n_head", loaded.get("n_head")),
         "d_model": st.get("d_model", loaded.get("d_model")),
@@ -444,26 +511,3 @@ def summarize_inference(source: str, events: list[dict]) -> dict:
 
 def summarize_ollama(events: list[dict]) -> dict:
     return summarize_inference("ollama", events)
-
-
-def summarize_training(events: list[dict]) -> dict:
-    steps = [e for e in events if e.get("type") == "step"]
-    vals = [e for e in events if e.get("type") == "val"]
-    snaps = [e for e in events if e.get("type") == "snapshot"]
-    start = next((e for e in events if e.get("type") == "start"), None)
-    finite = [e["loss"] for e in steps if isinstance(e.get("loss"), (int, float))]
-    grads = [e["grad_norm"] for e in steps if isinstance(e.get("grad_norm"), (int, float))]
-    val_losses = [e["val_loss"] for e in vals if isinstance(e.get("val_loss"), (int, float))]
-    err = next((e for e in reversed(events) if e.get("type") == "error"), None)
-    return {
-        "total_steps": start.get("total_steps") if start else None,
-        "params": start.get("params") if start else None,
-        "last_step": steps[-1]["step"] if steps else 0,
-        "last_loss": steps[-1].get("loss") if steps else None,
-        "min_loss": min(finite) if finite else None,
-        "max_grad_norm": max(grads) if grads else None,
-        "last_val_loss": vals[-1]["val_loss"] if vals else None,
-        "min_val_loss": min(val_losses, default=None),
-        "snapshots": len(snaps),
-        "error": err.get("message") if err else None,
-    }

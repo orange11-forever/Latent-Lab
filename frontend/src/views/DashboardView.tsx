@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react";
-import { api } from "../api";
+import { useLiveRun } from "../hooks/useLiveRun";
 import { EChart } from "../components/EChart";
 import {
   ConclusionBadge,
   fmtNum,
   fmtSec,
   ProvenanceBar,
+  gradientPeakLabel,
+  validationInfo,
   SourceBadge,
   StatusBadge,
 } from "../components/Formatters";
@@ -44,60 +45,10 @@ export function DashboardView({
     runs.find((r) => r.spec.source === "pytorch" && r.spec.kind === "inference") ||
     null;
 
-  const [inferenceDetail, setInferenceDetail] = useState<RunRecord | null>(null);
-  const [torchDetail, setTorchDetail] = useState<RunRecord | null>(null);
-
-  useEffect(() => {
-    if (!latestExternal) {
-      setInferenceDetail(null);
-      return;
-    }
-    let alive = true;
-    const load = () =>
-      api.getRun(latestExternal.spec.id).then((d) => {
-        if (alive) setInferenceDetail(d);
-      });
-    load();
-    if (
-      latestExternal.status.status === "running" ||
-      latestExternal.status.status === "queued"
-    ) {
-      const iv = setInterval(load, 500);
-      return () => {
-        alive = false;
-        clearInterval(iv);
-      };
-    }
-    return () => {
-      alive = false;
-    };
-  }, [latestExternal?.spec.id, latestExternal?.status.status]);
-
-  useEffect(() => {
-    if (!latestTorchTrain) {
-      setTorchDetail(null);
-      return;
-    }
-    let alive = true;
-    const load = () =>
-      api.getRun(latestTorchTrain.spec.id).then((d) => {
-        if (alive) setTorchDetail(d);
-      });
-    load();
-    if (
-      latestTorchTrain.status.status === "running" ||
-      latestTorchTrain.status.status === "queued"
-    ) {
-      const iv = setInterval(load, 600);
-      return () => {
-        alive = false;
-        clearInterval(iv);
-      };
-    }
-    return () => {
-      alive = false;
-    };
-  }, [latestTorchTrain?.spec.id, latestTorchTrain?.status.status]);
+  const inference = useLiveRun(latestExternal?.spec.id, latestExternal ?? undefined);
+  const training = useLiveRun(latestTorchTrain?.spec.id, latestTorchTrain ?? undefined);
+  const inferenceDetail = inference.run;
+  const torchDetail = training.run;
 
   return (
     <div>
@@ -134,7 +85,8 @@ export function DashboardView({
             </span>
           </h3>
 
-          {!inferenceDetail ? (
+          {inference.error && <div className="note warn" role="alert">{inference.error} <button className="btn sm" onClick={inference.retry}>重试</button></div>}
+          {!inferenceDetail && latestExternal ? null : !inferenceDetail ? (
             <div className="note info">
               还没有推理记录。新建一次推理，选择服务和模型后即可观察生成过程。
             </div>
@@ -182,7 +134,8 @@ export function DashboardView({
             </span>
           </h3>
 
-          {!torchDetail ? (
+          {training.error && <div className="note warn" role="alert">{training.error} <button className="btn sm" onClick={training.retry}>重试</button></div>}
+          {!torchDetail && latestTorchTrain ? null : !torchDetail ? (
             <div className="note info">
               还没有 PyTorch 训练记录。点击右上角「▶ 新运行」启动小型字符级 Transformer 训练，实时观察损失与梯度变化。
             </div>
@@ -430,7 +383,8 @@ export function DashboardView({
 
 function InferenceLiveCard({ run }: { run: RunRecord }) {
   const evs = run.events || [];
-  const latest = run.summary?.trials?.at(-1)?.trial ?? 1;
+  const latest = Math.max(run.summary?.trials?.at(-1)?.trial ?? 1,
+    evs.reduce((trial, event) => Math.max(trial, event.trial ?? 0), 1));
   const chunks = evs.filter((e) => e.type === "chunk" && (e.trial ?? 1) === latest);
   const native = run.spec.source === "ollama";
   const respText = chunks
@@ -448,6 +402,10 @@ function InferenceLiveCard({ run }: { run: RunRecord }) {
 
   return (
     <>
+      {run.summary.aggregate?.wall_s && <div className="mini" style={{ marginBottom: 6 }}>
+        已完成 {run.summary.aggregate.wall_s.n} 轮 · 整轮耗时中位数 {fmtSec(run.summary.aggregate.wall_s.median)} ·
+        首分块中位数 {fmtSec(run.summary.aggregate.ttft_s?.median)}
+      </div>}
       <div className="gen">
         <div className="prompt">{(run.spec.config.repetitions ?? 1) > 1 && `第 ${latest} 轮 · `}提示词：{run.spec.input?.prompt}</div>
         {thinkText && (
@@ -577,10 +535,11 @@ function TorchLiveCard({ run }: { run: RunRecord }) {
           </div>
         </div>
         <div className="stat">
-          <div className="mini">梯度范数峰值</div>
+          <div className="mini">{gradientPeakLabel(run.summary)}</div>
           <div className="big">{fmtNum(run.summary?.max_grad_norm, 2)}</div>
         </div>
       </div>
+      <div className="mini" style={{ marginTop: 6 }}>{validationInfo(run)}</div>
       {run.status.error && (
         <div className="note warn" style={{ marginTop: 8 }}>
           {run.status.error}
