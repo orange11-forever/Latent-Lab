@@ -1,24 +1,26 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { api } from "./api";
-import { ImportBundleModal, QuestionReportModal } from "./components/ArchiveModal";
+import { useWorkspace } from "./hooks/useWorkspace";
 import { SourceBadge } from "./components/Formatters";
-import { NewQuestionModal, NewRunModal } from "./components/Modals";
-import { SweepModal } from "./components/SweepModal";
 import type {
   ExperimentMode,
   InferenceBackend,
-  Question,
   RunRecord,
   RunSource,
-  SweepRecord,
-  SystemStatus,
 } from "./types";
-import { CompareView } from "./views/CompareView";
 import { DashboardView } from "./views/DashboardView";
-import { InternalsView } from "./views/InternalsView";
-import { QuestionsView } from "./views/QuestionsView";
-import { RunDetailView } from "./views/RunDetailView";
-import { SweepsView } from "./views/SweepsView";
+import type { QuestionDrafts } from "./views/QuestionsView";
+
+const CompareView = lazy(() => import("./views/CompareView").then(m => ({ default: m.CompareView })));
+const InternalsView = lazy(() => import("./views/InternalsView").then(m => ({ default: m.InternalsView })));
+const QuestionsView = lazy(() => import("./views/QuestionsView").then(m => ({ default: m.QuestionsView })));
+const RunDetailView = lazy(() => import("./views/RunDetailView").then(m => ({ default: m.RunDetailView })));
+const SweepsView = lazy(() => import("./views/SweepsView").then(m => ({ default: m.SweepsView })));
+const ImportBundleModal = lazy(() => import("./components/ArchiveModal").then(m => ({ default: m.ImportBundleModal })));
+const QuestionReportModal = lazy(() => import("./components/ArchiveModal").then(m => ({ default: m.QuestionReportModal })));
+const NewQuestionModal = lazy(() => import("./components/Modals").then(m => ({ default: m.NewQuestionModal })));
+const NewRunModal = lazy(() => import("./components/Modals").then(m => ({ default: m.NewRunModal })));
+const SweepModal = lazy(() => import("./components/SweepModal").then(m => ({ default: m.SweepModal })));
 
 type Page =
   | "dashboard"
@@ -31,11 +33,8 @@ type Page =
   | "internals";
 
 export function App() {
-  const [system, setSystem] = useState<SystemStatus | null>(null);
-  const [questions, setQuestions] = useState<Question[]>([]);
-  const [runs, setRuns] = useState<RunRecord[]>([]);
-  const [sweeps, setSweeps] = useState<SweepRecord[]>([]);
-
+  const { system, questions, runs, sweeps, refreshError, refreshAll } = useWorkspace();
+  const [drafts, setDrafts] = useState<QuestionDrafts>({});
   const [page, setPage] = useState<Page>("dashboard");
   const [selectedQuestionId, setSelectedQuestionId] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
@@ -46,7 +45,6 @@ export function App() {
   const [preferredModels, setPreferredModels] = useState<Record<InferenceBackend, string>>({
     ollama: "qwen3:4b", openai_compatible: "",
   });
-  const refreshing = useRef(false);
 
   const [showNewQuestion, setShowNewQuestion] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
@@ -66,32 +64,6 @@ export function App() {
     cloneFrom?: RunRecord | null;
   }>({ open: false });
   const [startingOllama, setStartingOllama] = useState(false);
-
-  const refreshAll = useCallback(async () => {
-    if (refreshing.current) return;
-    refreshing.current = true;
-    // A slow backend discovery must not delay showing experiments already saved on disk.
-    await Promise.allSettled([
-      api.getSystemStatus().then(setSystem),
-      api.listQuestions().then(setQuestions),
-      api.listRuns().then(setRuns),
-      api.listSweeps().then(setSweeps),
-    ]);
-    refreshing.current = false;
-  }, []);
-
-  useEffect(() => {
-    refreshAll();
-  }, [refreshAll]);
-
-  // 有运行或扫参在进行时加快刷新频率
-  const hasActiveRun =
-    runs.some((r) => r.status.status === "running" || r.status.status === "queued") ||
-    sweeps.some((s) => s.status === "running");
-  useEffect(() => {
-    const iv = setInterval(refreshAll, hasActiveRun ? 1500 : 6000);
-    return () => clearInterval(iv);
-  }, [hasActiveRun, refreshAll]);
 
   async function handleStartOllama() {
     setStartingOllama(true);
@@ -226,7 +198,7 @@ export function App() {
         <button
           className="btn"
           onClick={() => setShowImportModal(true)}
-          title="导入离线自包含实验包 (.zip)"
+          title="导入实验备份 (.zip)"
         >
           ↑ 导入实验包
         </button>
@@ -344,6 +316,10 @@ export function App() {
       </nav>
 
       <main className="main">
+        {refreshError && <div role="alert" className="note warn">
+          列表刷新失败，部分数据可能已过时。{refreshError} <button className="btn sm" onClick={() => refreshAll()}>重试</button>
+        </div>}
+        <Suspense fallback={<div role="status">正在加载…</div>}>
         {page === "dashboard" && (
           <DashboardView
             runs={runs}
@@ -368,6 +344,8 @@ export function App() {
         {page === "questions" && (
           <QuestionsView
             questions={questions}
+            drafts={drafts}
+            setDrafts={setDrafts}
             selectedId={selectedQuestionId}
             onSelectQuestion={setSelectedQuestionId}
             onNewQuestion={() => setShowNewQuestion(true)}
@@ -485,7 +463,9 @@ export function App() {
 
         {page === "run-detail" && selectedRunId && (
           <RunDetailView
+            key={selectedRunId}
             runId={selectedRunId}
+            listed={runs.find(r => r.spec.id === selectedRunId)}
             questions={questions}
             onBack={() => setPage("dashboard")}
             onCloneRun={(run) =>
@@ -524,8 +504,10 @@ export function App() {
             onOpenCompareProbe={(runIds) => openCompare("pytorch-probe", runIds)}
           />
         )}
+        </Suspense>
       </main>
 
+      <Suspense fallback={null}>
       {showNewQuestion && (
         <NewQuestionModal
           onClose={() => setShowNewQuestion(false)}
@@ -568,6 +550,7 @@ export function App() {
             refreshAll();
           }}
           onOpenQuestion={openQuestion}
+          onOpenSweep={(id) => { setSelectedSweepId(id); setPage("sweeps"); }}
           onOpenRun={openRun}
         />
       )}
@@ -588,6 +571,7 @@ export function App() {
           }}
         />
       )}
+      </Suspense>
     </div>
   );
 }

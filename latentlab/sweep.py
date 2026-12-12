@@ -10,16 +10,16 @@ from __future__ import annotations
 
 import copy
 import math
-import queue
 import re
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
-from .compare import compare_runs
+from .compare import compare_sweep, sweep_baseline
+from .experiments import probe_request, supported_probe_dtypes, training_request
 from .inference import InferenceRegistry, InferenceRunner, RunOwnedElsewhere
 from .probe import DEFAULT_HF_ENDPOINT, ProbeManager, build_probe_spec
+from .scheduler import WorkspaceScheduler
 from .store import TERMINAL, Store, now_iso, read_json, write_json
 from .trainer import TrainingManager, build_training_spec
 
@@ -162,31 +162,48 @@ def available_sweep_variables(run: dict[str, Any]) -> dict[str, Any]:
                 "suggested": [64, 128, 256],
             })
     elif source == "pytorch" and kind == "inference":
+        resolved = (run.get("summary") or {}).get("resolved") or {}
+        dtypes = supported_probe_dtypes(spec)
+        limit = int(cfg.get("max_seq_len", 384))
+        length = int(cfg.get("max_new_tokens", 16))
+        context = min(int(mdl.get("context_length") or 1024), 1024)
+        if resolved.get("max_seq_len") and resolved["max_seq_len"] < limit:
+            context = min(context, resolved["max_seq_len"])
+        max_effective = min(context, limit)
+        steps = [n for n in (0, 1, 4, 8, 16, 32) if n < max_effective]
+        lengths = sorted({n for n in (16, 32, 64, 128, 256, 384, context)
+                          if max(16, length + 1) <= n <= context})
         variables = [
-            {
-                "key": "config.dtype",
-                "label": "计算精度 (dtype)",
-                "type": "enum",
-                "current": cfg.get("dtype", "auto"),
-                "choices": ["float32", "float16", "bfloat16"],
-                "suggested": ["float32", "float16"],
-            },
             {
                 "key": "config.temperature",
                 "label": "温度 (temperature)",
                 "type": "float",
                 "current": cfg.get("temperature", 0.0),
-                "suggested": [0.0, 0.5, 1.0],
+                "suggested": [0.0, 0.5, 1.0] if resolved.get("max_new_tokens", length) else [],
             },
             {
                 "key": "config.max_new_tokens",
                 "label": "生成步数 (max_new_tokens)",
                 "type": "int",
                 "current": cfg.get("max_new_tokens", 16),
-                "suggested": [8, 16, 32],
+                "suggested": steps,
+            },
+            {
+                "key": "config.max_seq_len",
+                "label": "序列上限 (max_seq_len)",
+                "type": "int",
+                "current": limit,
+                "suggested": lengths,
             },
         ]
-        if mdl.get("source_type") != "char_snapshot":
+        variables = [v for v in variables if len(v["suggested"]) >= 2]
+        if len(dtypes) >= 2:
+            variables.append({
+                "key": "config.dtype", "label": "计算精度 (dtype)", "type": "enum",
+                "current": resolved.get("dtype") or cfg.get("dtype", "auto"),
+                "choices": dtypes, "suggested": dtypes,
+            })
+        if mdl.get("source_type") != "char_snapshot" and resolved.get("chat_template_available") is not False:
             variables.append({
                 "key": "input.apply_chat_template",
                 "label": "对话模板 (chat_template)",
@@ -230,11 +247,7 @@ def _metrics_meta_for(source: str, kind: str) -> dict[str, str]:
 
 def _extract_item_metrics(source: str, kind: str, summary: dict[str, Any]) -> tuple[Any, Any]:
     if source == "pytorch" and kind == "training":
-        primary = summary.get("min_val_loss")
-        if primary is None:
-            primary = summary.get("min_loss")
-        secondary = summary.get("max_grad_norm")
-        return primary, secondary
+        return summary.get("min_val_loss"), summary.get("max_grad_norm")
     if source == "pytorch" and kind == "inference":
         return summary.get("peak_activation_l2"), summary.get("probe_forward_s")
     agg = summary.get("aggregate") or {}
@@ -323,25 +336,45 @@ class SweepManager:
         self._default_hf_endpoint_fn = default_hf_endpoint_fn or (lambda: DEFAULT_HF_ENDPOINT)
         self.sweeps_dir = self.store.root / "sweeps"
         self.sweeps_dir.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        self._queue: queue.Queue[str] = queue.Queue()
+        self._lock = store.workspace_lock
         self._cancel_flags: dict[str, threading.Event] = {}
-        self._recover_interrupted()
-        self._worker = threading.Thread(target=self._worker_loop, daemon=True)
-        self._worker.start()
+        self._scheduler = WorkspaceScheduler(store, train_mgr, probe_mgr, inference_runner, self._recover_interrupted)
+
+    def submit(self, spec_body: dict, meta: dict, custom_text: str | None = None) -> dict:
+        return self._scheduler.submit(spec_body, meta, custom_text)
+
+    def cancel_run(self, rid: str) -> None:
+        self._scheduler.cancel_run(rid)
+
+    def recover_if_idle(self) -> None:
+        self._scheduler.recover_if_idle()
+
+    def close(self) -> None:
+        with self._lock:
+            for flag in self._cancel_flags.values():
+                flag.set()
+        self._scheduler.close()
 
     def _recover_interrupted(self) -> None:
-        with self._lock:
-            for p in self.sweeps_dir.glob("sweep-*.json"):
-                sw = read_json(p)
-                if not sw or sw.get("status") not in {"queued", "running"}:
+        """Only called under the scheduler lease, after child and HTTP worker recovery."""
+        for path in self.sweeps_dir.glob("sweep-*.json"):
+            sw = read_json(path)
+            if not sw or sw.get("status") not in {"queued", "running"}:
+                continue
+            for item in sw.get("items") or []:
+                if item.get("status") in TERMINAL:
                     continue
-                for item in sw.get("items") or []:
-                    if item.get("status") in {"pending", "queued", "running"}:
-                        item["status"] = "cancelled"
-                sw["status"] = "cancelled"
-                sw["ended_at"] = now_iso()
-                write_json(p, sw)
+                item["status"] = "cancelled"
+                rid = item.get("run_id")
+                if rid:
+                    try:
+                        state = self.store.status(rid)
+                    except KeyError:
+                        continue
+                    if state.get("status") in TERMINAL:
+                        item.update(status=state["status"], error=state.get("error"))
+            sw.update(status="cancelled", ended_at=now_iso(), interrupted=True)
+            write_json(path, sw)
 
     def _next_sweep_id(self) -> tuple[str, int]:
         nums = [
@@ -363,53 +396,16 @@ class SweepManager:
     def _build_training_candidate(
         self, baseline_dir: Path, baseline_spec: dict[str, Any], variable_key: str, val: Any
     ) -> tuple[dict[str, Any], str | None]:
-        mdl = baseline_spec.get("model") or {}
         inp = baseline_spec.get("input") or {}
-        cfg = baseline_spec.get("config") or {}
-        cap = baseline_spec.get("capture") or {}
-        env = baseline_spec.get("environment") or {}
-
-        dataset_id = inp.get("dataset_id") or "classical_cn"
-        req: dict[str, Any] = {
-            "dataset_id": dataset_id,
-            "n_layer": mdl.get("n_layer", 4),
-            "n_head": mdl.get("n_head", 4),
-            "d_model": mdl.get("d_model", 128),
-            "dropout": mdl.get("dropout", 0.1),
-            "lr": cfg.get("lr", 1e-3),
-            "lr_schedule": cfg.get("lr_schedule", "constant"),
-            "batch_sampler": cfg.get("batch_sampler", "all_windows"),
-            "batch_size": cfg.get("batch_size", 64),
-            "block_size": cfg.get("block_size", 128),
-            "steps": cfg.get("steps", 600),
-            "weight_decay": cfg.get("weight_decay", 0.01),
-            "grad_clip": cfg.get("grad_clip", 0.0),
-            "seed": cfg.get("seed", 42),
-            "device": env.get("device"),
-            "log_every": cap.get("log_every"),
-            "val_every": cap.get("val_every"),
-            "param_every": cap.get("param_every"),
-            "fault_inject": cfg.get("fault_inject"),
-        }
+        req = training_request(baseline_spec)
+        dataset_id = req["dataset_id"]
         if dataset_id == "custom":
             corpus_path = baseline_dir / "corpus.txt"
             if not corpus_path.is_file():
                 raise ValueError(f"基准运行 {baseline_spec.get('id')} 缺少自定义语料文件 corpus.txt")
             req["file_path"] = str(corpus_path)
 
-        field_map = {
-            "config.lr": "lr",
-            "config.lr_schedule": "lr_schedule",
-            "config.batch_size": "batch_size",
-            "config.block_size": "block_size",
-            "config.grad_clip": "grad_clip",
-            "config.weight_decay": "weight_decay",
-            "model.dropout": "dropout",
-            "model.n_layer": "n_layer",
-            "config.seed": "seed",
-        }
-        req[field_map[variable_key]] = val
-
+        req[variable_key.split(".", 1)[1]] = val
         spec_body, custom_text = build_training_spec(req)
         if dataset_id == "custom":
             if spec_body["input"]["sha256"] != inp.get("sha256"):
@@ -419,56 +415,25 @@ class SweepManager:
         return spec_body, custom_text
 
     def _build_probe_candidate(
-        self, baseline_spec: dict[str, Any], variable_key: str, val: Any
+        self, baseline_spec: dict[str, Any], variable_key: str, val: Any, resolved: dict | None = None
     ) -> dict[str, Any]:
-        mdl = baseline_spec.get("model") or {}
-        inp = baseline_spec.get("input") or {}
-        cfg = baseline_spec.get("config") or {}
-        env = baseline_spec.get("environment") or {}
-        src_type = mdl.get("source_type") or "hf_hub"
-
-        req: dict[str, Any] = {
-            "model_source": src_type,
-            "prompt": inp.get("prompt", ""),
-            "apply_chat_template": bool(inp.get("apply_chat_template", False)),
-            "max_new_tokens": cfg.get("max_new_tokens", 16),
-            "max_seq_len": cfg.get("max_seq_len", 384),
-            "temperature": cfg.get("temperature", 0.0),
-            "dtype": cfg.get("dtype", "auto"),
-            "seed": cfg.get("seed", 42),
-            "device": env.get("device"),
-        }
-        if src_type == "local_dir":
-            req["model_ref"] = mdl.get("model_ref")
-        elif src_type == "hf_hub":
-            req["model_ref"] = mdl.get("model_ref") or mdl.get("name")
-            req["revision"] = mdl.get("revision") or "main"
-            req["hf_endpoint"] = mdl.get("hf_endpoint")
-            if mdl.get("cache_dir"):
-                req["cache_dir"] = mdl.get("cache_dir")
-        elif src_type == "char_snapshot":
-            req["snapshot_run_id"] = mdl.get("snapshot_run_id")
-            req["snapshot_tag"] = mdl.get("snapshot_tag")
-            req["snapshot_step"] = mdl.get("snapshot_step")
-            req["snapshot_fingerprint"] = mdl.get("fingerprint")
-
-        field_map = {
-            "config.dtype": "dtype",
-            "config.temperature": "temperature",
-            "config.max_new_tokens": "max_new_tokens",
-            "input.apply_chat_template": "apply_chat_template",
-        }
-        req[field_map[variable_key]] = val
-        return build_probe_spec(
+        req = probe_request(baseline_spec, resolved)
+        req[variable_key.split(".", 1)[1]] = val
+        candidate = build_probe_spec(
             req,
             runs_dir=self.store.runs_dir,
             default_hf_endpoint=self._default_hf_endpoint_fn(),
         )
+        context = candidate["model"].get("context_length")
+        if context and ((variable_key == "config.max_new_tokens" and val >= context)
+                        or (variable_key == "config.max_seq_len" and val > context)):
+            raise ValueError(f"候选值超出模型的有效上下文长度（{context}）")
+        if variable_key == "config.dtype" and val not in supported_probe_dtypes(candidate):
+            raise ValueError("该设备或模型无法以指定精度执行探针")
+        return candidate
 
-    def _build_external_candidate(
-        self, baseline_spec: dict[str, Any], variable_key: str, val: Any
-    ) -> dict[str, Any]:
-        source = baseline_spec["source"]
+    @staticmethod
+    def _external_request(baseline_spec: dict[str, Any], variable_key: str, val: Any) -> dict[str, Any]:
         mdl = baseline_spec.get("model") or {}
         inp = baseline_spec.get("input") or {}
         cfg = baseline_spec.get("config") or {}
@@ -495,11 +460,7 @@ class SweepManager:
         else:
             raise ValueError(f"不支持的外部推理扫参变量：{variable_key}")
 
-        adapter = self.backends.get(source)
-        target_url = frozen_url or adapter.base_url
-        if target_url:
-            adapter = adapter.at_url(target_url)
-        return adapter.build_spec(req)
+        return req
 
     def create_sweep(
         self,
@@ -511,7 +472,7 @@ class SweepManager:
         auto_create_question: bool = True,
         title: str | None = None,
     ) -> dict[str, Any]:
-        baseline = self.store.get_run(baseline_run_id, with_summary=False)
+        baseline = self.store.get_run(baseline_run_id)
         baseline_dir = self.store.run_dir(baseline_run_id)
         baseline_spec = baseline["spec"]
         baseline_meta = baseline.get("meta") or {}
@@ -542,15 +503,13 @@ class SweepManager:
             if source == "pytorch" and kind == "training":
                 self._build_training_candidate(baseline_dir, baseline_spec, variable_key, nv)
             elif source == "pytorch" and kind == "inference":
-                self._build_probe_candidate(baseline_spec, variable_key, nv)
+                self._build_probe_candidate(baseline_spec, variable_key, nv, baseline["summary"].get("resolved"))
             else:
-                env = baseline_spec.get("environment") or {}
-                frozen_url = env.get("base_url") or env.get("ollama_url")
-                adapter = self.backends.get(source)
-                target_url = frozen_url or adapter.base_url
-                if not target_url:
+                req = self._external_request(baseline_spec, variable_key, nv)
+                adapter = self.backends.for_request(source, req)
+                if not adapter.base_url:
                     raise ValueError("外部推理服务地址未配置，无法创建扫参")
-                adapter.at_url(target_url)
+                adapter.validate_options(req["options"])
 
         qid = (question_id or "").strip() or None
         if qid is not None and not self.store.get_question(qid):
@@ -558,14 +517,6 @@ class SweepManager:
 
         var_label = var_meta["label"]
         clean_title = (title or "").strip() or f"{var_label} 单变量批量扫参"
-        if qid is None and auto_create_question:
-            q = self.store.create_question(
-                title=clean_title,
-                hypothesis=f"固定 {baseline_run_id} 的其余条件，观察 {var_label} 变化对核心指标的影响。",
-                variable=var_label,
-            )
-            qid = q["id"]
-
         items = [
             {
                 "index": idx,
@@ -580,10 +531,15 @@ class SweepManager:
             for idx, nv in enumerate(normalized)
         ]
 
-        with self._lock:
+        with self._scheduler.admit():
+            if qid is None and auto_create_question:
+                q = self.store.create_question(
+                    title=clean_title,
+                    hypothesis=f"固定 {baseline_run_id} 的其余条件，观察 {var_label} 变化对核心指标的影响。",
+                    variable=var_label,
+                )
+                qid = q["id"]
             sid, seq = self._next_sweep_id()
-            cancel_ev = threading.Event()
-            self._cancel_flags[sid] = cancel_ev
             sweep_doc = {
                 "id": sid,
                 "seq": seq,
@@ -604,248 +560,157 @@ class SweepManager:
                 "items": items,
             }
             write_json(self.sweeps_dir / f"{sid}.json", sweep_doc)
-            self._queue.put(sid)
+            self._cancel_flags[sid] = threading.Event()
+            self._scheduler.enqueue(lambda: self._execute_sweep(sid), lambda message: self._fail_sweep(sid, message))
 
-        return self.enrich_sweep(sweep_doc)
-
-    def _cancel_underlying_run(self, source: str, kind: str, rid: str) -> None:
-        try:
-            rdir = self.store.run_dir(rid)
-        except KeyError:
-            return
-        try:
-            if source != "pytorch":
-                self.inference_runner.cancel(rid, rdir)
-            elif kind == "inference":
-                self.probe_mgr.cancel(rid, rdir)
-            else:
-                self.train_mgr.cancel(rid, rdir)
-        except RunOwnedElsewhere:
-            pass
+        return self.get_sweep(sid)
 
     def cancel(self, sid: str) -> dict[str, Any]:
+        active = None
         with self._lock:
             path = self._sweep_path(sid)
             sw = read_json(path)
             if not sw:
                 raise KeyError(sid)
-            ev = self._cancel_flags.setdefault(sid, threading.Event())
-            ev.set()
-            active_rids: list[str] = []
             if sw.get("status") not in TERMINAL:
+                event = self._cancel_flags.get(sid)
+                if event is None:
+                    raise RunOwnedElsewhere("当前实例没有这个扫参任务的调度权，请在发起任务的窗口取消。")
+                event.set()
+                sw["cancel_requested"] = True
                 for item in sw.get("items") or []:
                     if item.get("status") == "pending":
                         item["status"] = "cancelled"
-                    elif item.get("status") in {"queued", "running"} and item.get("run_id"):
-                        active_rids.append(item["run_id"])
-                        item["status"] = "cancelled"
-                sw["status"] = "cancelled"
-                sw["ended_at"] = now_iso()
+                    elif item.get("status") in {"queued", "running"}:
+                        active = item.get("run_id")
+                if not active:
+                    sw.update(status="cancelled", ended_at=now_iso())
                 write_json(path, sw)
-            source = sw["source"]
-            kind = sw["kind"]
-
-        for rid in active_rids:
-            self._cancel_underlying_run(source, kind, rid)
-
+        if active:
+            self.cancel_run(active)
         return self.get_sweep(sid)
 
-    def _worker_loop(self) -> None:
-        while True:
-            sid = self._queue.get()
-            try:
-                self._execute_sweep(sid)
-            except Exception:  # noqa: BLE001
-                with self._lock:
-                    p = self.sweeps_dir / f"{sid}.json"
-                    sw = read_json(p)
-                    if sw and sw.get("status") not in TERMINAL:
-                        sw["status"] = "failed"
-                        sw["ended_at"] = now_iso()
-                        write_json(p, sw)
-            finally:
-                self._queue.task_done()
+    def _fail_sweep(self, sid: str, message: str) -> None:
+        with self._lock:
+            self._cancel_flags.pop(sid, None)
+            path = self._sweep_path(sid)
+            sw = read_json(path)
+            if not sw or sw.get("status") in TERMINAL:
+                return
+            for item in sw["items"]:
+                if item.get("status") not in TERMINAL:
+                    item.update(status="cancelled", error="调度失败，未继续执行。")
+            sw.update(status="failed", ended_at=now_iso(), error=message)
+            write_json(path, sw)
 
     def _execute_sweep(self, sid: str) -> None:
         with self._lock:
-            path = self.sweeps_dir / f"{sid}.json"
+            path = self._sweep_path(sid)
             sw = read_json(path)
-            if not sw:
+            stop = self._cancel_flags[sid]
+            if sw["status"] in TERMINAL:
+                self._cancel_flags.pop(sid, None)
                 return
-            cancel_ev = self._cancel_flags.setdefault(sid, threading.Event())
-            if cancel_ev.is_set() or sw.get("status") == "cancelled":
-                for item in sw.get("items") or []:
-                    if item.get("status") == "pending":
-                        item["status"] = "cancelled"
-                sw["status"] = "cancelled"
-                sw["ended_at"] = sw.get("ended_at") or now_iso()
-                write_json(path, sw)
-                return
-            sw["status"] = "running"
-            sw["started_at"] = now_iso()
+            sw.update(status="running", started_at=now_iso())
             write_json(path, sw)
 
-        baseline_id = sw["baseline_run_id"]
-        baseline = self.store.get_run(baseline_id, with_summary=False)
-        baseline_dir = self.store.run_dir(baseline_id)
-        baseline_spec = baseline["spec"]
-        source = sw["source"]
-        kind = sw["kind"]
-        variable_key = sw["variable_key"]
-        qid = sw.get("question_id")
-        num_items = len(sw.get("items") or [])
-
-        for idx in range(num_items):
-            if cancel_ev.is_set():
+        bid, key = sw["baseline_run_id"], sw["variable_key"]
+        baseline = self.store.get_run(bid)
+        spec, folder = baseline["spec"], self.store.run_dir(bid)
+        source, kind, qid = sw["source"], sw["kind"], sw.get("question_id")
+        for item in sw["items"]:
+            if stop.is_set():
                 break
-
-            with self._lock:
-                sw = read_json(path) or sw
-                item = sw["items"][idx]
-                if item.get("status") == "cancelled":
-                    continue
-                val = item["value"]
-                label = item["label"]
-
-            # 构建单次克隆规格并启动运行
             try:
-                custom_text = None
+                custom = None
                 if source == "pytorch" and kind == "training":
-                    spec_body, custom_text = self._build_training_candidate(
-                        baseline_dir, baseline_spec, variable_key, val
-                    )
-                elif source == "pytorch" and kind == "inference":
-                    spec_body = self._build_probe_candidate(baseline_spec, variable_key, val)
+                    body, custom = self._build_training_candidate(folder, spec, key, item["value"])
+                elif source == "pytorch":
+                    body = self._build_probe_candidate(spec, key, item["value"], baseline["summary"].get("resolved"))
                 else:
-                    spec_body = self._build_external_candidate(baseline_spec, variable_key, val)
-
-                meta = {
-                    "question_id": qid,
-                    "label": label,
-                    "note": f"来自单变量扫参 {sid}（基准 {baseline_id}）",
-                }
-                created_spec = self.store.create_run(spec_body, meta)
-                rid = created_spec["id"]
-                if qid:
-                    try:
-                        self.store.update_question(qid, {})
-                    except KeyError:
-                        pass
-            except Exception as exc:  # noqa: BLE001
+                    body = self.backends.build_spec(source, self._external_request(spec, key, item["value"]))
+                meta = {"question_id": qid, "label": item["label"], "note": f"来自单变量扫参 {sid}（基准 {bid}）"}
                 with self._lock:
-                    sw = read_json(path) or sw
-                    sw["items"][idx]["status"] = "failed"
-                    sw["items"][idx]["error"] = str(exc)
+                    if stop.is_set():
+                        break
+                    if qid:
+                        self.store.update_question(qid, {})
+                    created = self._scheduler.create_run(body, meta, custom)
+                    rid = created["id"]
+                    item.update(run_id=rid, status="running")
                     write_json(path, sw)
-                continue
-
+                self._scheduler.execute(created, stop)
+                record = self.store.get_run(rid)
+                status, summary = record["status"], record["summary"]
+                primary, secondary = _extract_item_metrics(source, kind, summary)
+                item.update(status=status["status"], error=status.get("error") or summary.get("error"),
+                            primary_metric=primary, secondary_metric=secondary)
+            except Exception as exc:
+                item.update(status="failed", error=str(exc))
             with self._lock:
-                sw = read_json(path) or sw
-                sw["items"][idx]["run_id"] = rid
-                sw["items"][idx]["status"] = "running"
-                write_json(path, sw)
-
-            rdir = self.store.run_dir(rid)
-            if source == "pytorch" and kind == "training":
-                self.train_mgr.start(rdir, created_spec, custom_text=custom_text)
-            elif source == "pytorch" and kind == "inference":
-                self.probe_mgr.start(rdir, created_spec)
-            else:
-                self.inference_runner.start(rdir, created_spec)
-
-            # 轮询直至当前候选运行进入终态（保证严格串行）
-            while True:
-                if cancel_ev.is_set():
-                    self._cancel_underlying_run(source, kind, rid)
-                    deadline = time.monotonic() + 3.0
-                    while time.monotonic() < deadline:
-                        if self.store.status(rid).get("status") in TERMINAL:
-                            break
-                        time.sleep(0.05)
-                    break
-
-                st = self.store.status(rid)
-                cur_status = st.get("status")
-                if cur_status in TERMINAL:
-                    break
-                if cur_status == "stalled":
-                    self._cancel_underlying_run(source, kind, rid)
-                    break
-                time.sleep(0.15)
-
-            run_record = self.store.get_run(rid, with_summary=True)
-            final_st = (run_record.get("status") or {}).get("status") or "failed"
-            final_err = (run_record.get("status") or {}).get("error") or (run_record.get("summary") or {}).get("error")
-            p_metric, s_metric = _extract_item_metrics(source, kind, run_record.get("summary") or {})
-
-            with self._lock:
-                sw = read_json(path) or sw
-                if cancel_ev.is_set() and final_st not in {"done", "failed"}:
-                    final_st = "cancelled"
-                sw["items"][idx]["status"] = final_st
-                sw["items"][idx]["error"] = final_err
-                sw["items"][idx]["primary_metric"] = p_metric
-                sw["items"][idx]["secondary_metric"] = s_metric
-                write_json(path, sw)
+                if not stop.is_set():
+                    write_json(path, sw)
 
         with self._lock:
-            sw = read_json(path)
-            if not sw:
-                return
-            if cancel_ev.is_set() or sw.get("status") == "cancelled":
-                for item in sw.get("items") or []:
-                    if item.get("status") in {"pending", "queued", "running"}:
+            if stop.is_set():
+                sw["cancel_requested"] = True
+                for item in sw["items"]:
+                    if item["status"] not in TERMINAL:
                         item["status"] = "cancelled"
                 sw["status"] = "cancelled"
+            elif all(it["status"] == "failed" for it in sw["items"]):
+                sw["status"] = "failed"
+                sw["error"] = "所有候选运行均失败，请查看各项错误。"
             else:
                 sw["status"] = "done"
-            sw["ended_at"] = sw.get("ended_at") or now_iso()
+            sw["ended_at"] = now_iso()
             write_json(path, sw)
+            self._cancel_flags.pop(sid, None)
 
     def enrich_sweep(self, sweep_dict: dict[str, Any]) -> dict[str, Any]:
         out = copy.deepcopy(sweep_dict)
-        source = out.get("source", "")
-        kind = out.get("kind", "")
+        source, kind = out.get("source", ""), out.get("kind", "")
         out["metrics_meta"] = _metrics_meta_for(source, kind)
-
-        loaded_runs: list[dict[str, Any]] = []
-        for item in out.get("items") or []:
+        baseline = sweep_baseline(self.store, out)
+        variable = out.get("variable_key", "")
+        items = out.get("items") or []
+        successful = []
+        for item in items:
             rid = item.get("run_id")
+            item.update(primary_metric=None, secondary_metric=None, sample_count=None, comparison=None)
             if not rid:
                 continue
             try:
-                run = self.store.get_run(rid, with_summary=True)
+                run = self.store.get_run(rid)
             except KeyError:
+                item.update(status="failed", error="缺少对应的运行记录")
                 continue
-            loaded_runs.append(run)
-            r_st = (run.get("status") or {}).get("status")
-            if r_st:
-                item["status"] = r_st
-            r_err = (run.get("status") or {}).get("error") or (run.get("summary") or {}).get("error")
-            if r_err:
-                item["error"] = r_err
-            p_metric, s_metric = _extract_item_metrics(source, kind, run.get("summary") or {})
-            item["primary_metric"] = p_metric
-            item["secondary_metric"] = s_metric
+            status, summary = run["status"], run["summary"]
+            item.update(status=status["status"], error=status.get("error") or summary.get("error") or item.get("error"))
+            if item["status"] != "done":
+                continue
+            successful.append(run)
+            item["comparison"] = compare_sweep(baseline, [run], variable)
+            item["primary_metric"], item["secondary_metric"] = _extract_item_metrics(source, kind, summary)
+            if kind == "training":
+                item.update(sample_count=summary.get("val_samples"), val_count=summary.get("val_count"),
+                            val_every=summary.get("val_every"), extrema_scope=summary.get("extrema_scope"))
+            elif source == "pytorch":
+                item["sample_count"] = summary.get("total_tokens")
+            else:
+                item["sample_count"] = ((summary.get("aggregate") or {}).get("wall_s") or {}).get("n")
 
-        items = out.get("items") or []
         out["total_count"] = len(items)
-        out["completed_count"] = sum(1 for it in items if it.get("status") in TERMINAL)
+        out["completed_count"] = sum(it.get("status") in TERMINAL for it in items)
+        out["success_count"] = len(successful)
+        out["failed_count"] = sum(it.get("status") == "failed" for it in items)
+        out["cancelled_count"] = sum(it.get("status") == "cancelled" for it in items)
         out["run_ids"] = [it["run_id"] for it in items if it.get("run_id")]
-
-        if len(loaded_runs) >= 2:
-            diff = compare_runs(loaded_runs)
-            out["comparison"] = {
-                "control_status": diff["control_status"],
-                "control_message": diff["control_message"],
-                "changed_keys": diff["changed_keys"],
-            }
-        else:
-            out["comparison"] = None
-
+        out["comparison"] = compare_sweep(baseline, successful, variable)
         return out
 
     def get_sweep(self, sid: str) -> dict[str, Any]:
+        self._scheduler.recover_if_idle()
         with self._lock:
             path = self._sweep_path(sid)
             sw = read_json(path)
@@ -853,7 +718,9 @@ class SweepManager:
             raise KeyError(sid)
         return self.enrich_sweep(sw)
 
-    def list_sweeps(self, question_id: str | None = None) -> list[dict[str, Any]]:
+    def list_sweeps(self, question_id: str | None = None, *, limit: int | None = None,
+                    offset: int = 0) -> list[dict[str, Any]]:
+        self._scheduler.recover_if_idle()
         docs: list[dict[str, Any]] = []
         with self._lock:
             paths = list(self.sweeps_dir.glob("sweep-*.json"))
@@ -865,4 +732,5 @@ class SweepManager:
                     continue
                 docs.append(sw)
         docs.sort(key=lambda d: d.get("seq", 0), reverse=True)
-        return [self.enrich_sweep(d) for d in docs]
+        page = docs[offset:] if limit is None else docs[offset:offset + limit]
+        return [self.enrich_sweep(d) for d in page]

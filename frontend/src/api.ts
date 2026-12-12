@@ -24,11 +24,29 @@ import type {
   TokenDrilldown,
 } from "./types";
 
-export async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...init,
-  });
+let session: Promise<string> | undefined;
+
+async function request(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
+  if (!init.method || init.method === "GET") return fetch(path, init);
+  const pending = session ??= req<{ token: string }>("/api/session", { cache: "no-store" })
+    .then(({ token }) => token)
+    .catch((error) => { session = undefined; throw error; });
+  const headers = new Headers(init.headers);
+  if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  headers.set("X-LatentLab-Session", await pending);
+  const res = await fetch(path, { ...init, headers, mode: "same-origin", redirect: "error" });
+  if (res.status === 403 && retry) {
+    const rejected = await res.clone().json().catch(() => null);
+    if (rejected?.code === "session_expired") {
+      if (session === pending) session = undefined;
+      return request(path, init, false);
+    }
+  }
+  return res;
+}
+
+async function checkedResponse(path: string, init?: RequestInit): Promise<Response> {
+  const res = await request(path, init);
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
@@ -43,9 +61,16 @@ export async function req<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore
     }
+    if (res.status === 413 && !detail.includes("按运行分别备份")) {
+      detail += "。请按运行分别备份，或取消附带权重快照和探针张量。";
+    }
     throw new Error(detail);
   }
-  return res.json();
+  return res;
+}
+
+export async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await checkedResponse(path, init)).json();
 }
 
 export const api = {
@@ -77,11 +102,13 @@ export const api = {
   patchQuestion: (qid: string, body: Partial<Question>) =>
     req<Question>(`/api/questions/${qid}`, { method: "PATCH", body: JSON.stringify(body) }),
 
-  listRuns: (params?: { question_id?: string; source?: string; kind?: string }) => {
+  listRuns: (params?: { question_id?: string; source?: string; kind?: string; limit?: number; offset?: number }) => {
     const sp = new URLSearchParams();
     if (params?.question_id) sp.set("question_id", params.question_id);
     if (params?.source) sp.set("source", params.source);
     if (params?.kind) sp.set("kind", params.kind);
+    if (params?.limit != null) sp.set("limit", String(params.limit));
+    if (params?.offset != null) sp.set("offset", String(params.offset));
     const qs = sp.toString();
     return req<RunRecord[]>(`/api/runs${qs ? `?${qs}` : ""}`);
   },
@@ -146,20 +173,20 @@ export const api = {
     req<SweepRecord>(`/api/sweeps/${sid}/cancel`, { method: "POST" }),
 
   // 研究报告导出与离线自包含实验包归档 (v0.4)
-  getQuestionReportMd: (qid: string) =>
-    req<QuestionReportMdResponse>(`/api/questions/${qid}/report.md`),
-  getQuestionReportDownloadUrl: (qid: string) =>
-    `/api/questions/${encodeURIComponent(qid)}/report.md?download=1`,
-  getQuestionExportZipUrl: (qid: string, includeArtifacts: boolean) =>
-    `/api/questions/${encodeURIComponent(qid)}/export.zip?include_artifacts=${
-      includeArtifacts ? "true" : "false"
-    }`,
-  getRunExportZipUrl: (rid: string, includeArtifacts: boolean) =>
-    `/api/runs/${encodeURIComponent(rid)}/export.zip?include_artifacts=${
-      includeArtifacts ? "true" : "false"
-    }`,
-  importBundleZip: async (file: File | ArrayBuffer): Promise<ArchiveImportResponse> => {
-    const body = file instanceof ArrayBuffer ? file : await file.arrayBuffer();
+  getQuestionReportMd: (qid: string, share: boolean) =>
+    req<QuestionReportMdResponse>(`/api/questions/${encodeURIComponent(qid)}/report.md?share=${share}`),
+  getQuestionReportDownloadUrl: (qid: string, share: boolean) =>
+    `/api/questions/${encodeURIComponent(qid)}/report.md?download=1&share=${share}`,
+  exportBackup: async (kind: "question" | "run", id: string, includeArtifacts: boolean) => {
+    const res = await checkedResponse(
+      `/api/${kind}s/${encodeURIComponent(id)}/export.zip?include_artifacts=${includeArtifacts}`
+    );
+    if (!res.headers.get("content-type")?.startsWith("application/zip")) {
+      throw new Error("未收到有效 ZIP 文件，请检查工作台服务。");
+    }
+    return res.blob();
+  },
+  importBundleZip: (body: File | ArrayBuffer): Promise<ArchiveImportResponse> => {
     return req<ArchiveImportResponse>("/api/archive/import", {
       method: "POST",
       headers: { "Content-Type": "application/zip" },

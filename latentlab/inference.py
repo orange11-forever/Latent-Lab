@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import errno
 import math
 import os
 import threading
@@ -18,39 +17,18 @@ from typing import Any, BinaryIO
 import httpx
 
 from .inference_adapter import WORKER_LOCK, InferenceAdapter, InferenceError
+from .jobs import RunOwnedElsewhere, claim, finish_run
 from .ollama import DEFAULT_URL as OLLAMA_URL, OllamaClient
 from .openai_compatible import OpenAICompatibleClient
 from .store import STALL_SECONDS, TERMINAL, RunWriter, read_event_file, read_json, summarize_inference
-
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
 
 
 class EndpointChanged(ValueError):
     """请求期待的服务地址与创建实验时看到的地址不同。"""
 
 
-class RunOwnedElsewhere(RuntimeError):
-    """当前实例无法安全接管这条仍有执行者的记录。"""
-
-
 def _claim_owner(folder: Path) -> BinaryIO:
-    # 文件永久保留。锁随句柄/进程释放，重新创建锁文件可能令两个写入者锁住不同的文件。
-    handle = (folder / WORKER_LOCK).open("a+b", buffering=0)
-    try:
-        handle.seek(0)
-        if os.name == "nt":
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        handle.close()
-        if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK} or getattr(exc, "winerror", None) in {32, 33}:
-            raise RunOwnedElsewhere("另一个服务实例正在操作此运行，请在启动它的实例中终止。") from None
-        raise
-    return handle
+    return claim(folder / WORKER_LOCK)
 
 
 def _legacy_idle(folder: Path) -> float:
@@ -129,16 +107,20 @@ class InferenceRegistry:
             self._adapters[backend] = adapter
         return adapter.status()
 
-    def build_spec(self, backend: str, req: dict) -> dict:
+    def for_request(self, backend: str, req: dict) -> InferenceAdapter:
         adapter = copy.copy(self.get(backend))
         if req.get("base_url") is not None and adapter.normalize_url(req["base_url"]) != adapter.base_url:
             raise EndpointChanged("推理服务地址已变更，请确认当前地址后重新创建实验")
-        return adapter.build_spec(req)
+        return adapter
+
+    def build_spec(self, backend: str, req: dict) -> dict:
+        return self.for_request(backend, req).build_spec(req)
 
 
 @dataclass
 class _ActiveRun:
     owner: BinaryIO
+    worker: threading.Thread | None = None
     stop: threading.Event = field(default_factory=threading.Event)
     loop: asyncio.AbstractEventLoop | None = None
     task: asyncio.Task | None = None
@@ -153,6 +135,7 @@ class InferenceRunner:
         self.registry = registry
         self._jobs: dict[str, _ActiveRun] = {}
         self._lock = threading.Lock()
+        self._closed = False
 
     def start(self, run_dir: Path, spec: dict) -> None:
         adapter = self.registry.get(spec["source"])
@@ -160,8 +143,8 @@ class InferenceRunner:
         frozen_url = environment.get("base_url") or environment.get("ollama_url") or adapter.base_url
         adapter = adapter.at_url(frozen_url)
         with self._lock:
-            if spec["id"] in self._jobs:
-                raise ValueError("该运行正在执行")
+            if self._closed or spec["id"] in self._jobs:
+                raise ValueError("执行器已关闭或该运行正在执行")
             owner = _claim_owner(Path(run_dir))
             try:
                 if (read_json(Path(run_dir) / "status.json", {}) or {}).get("status") in TERMINAL:
@@ -170,24 +153,32 @@ class InferenceRunner:
                 if owner.read(1) != b"1":
                     owner.write(b"1")
                 job = _ActiveRun(owner)
+                job.worker = threading.Thread(target=self._run, args=(Path(run_dir), spec, adapter, job),
+                                              name=f"latentlab-inference-{spec['id']}", daemon=True)
                 self._jobs[spec["id"]] = job
+                job.worker.start()
+            except Exception as exc:
+                self._jobs.pop(spec["id"], None)
+                with owner:
+                    finish_run(run_dir, "failed", f"推理线程启动失败（{type(exc).__name__}）", phase="startup")
             except BaseException:
                 owner.close()
                 raise
-        try:
-            worker = threading.Thread(target=self._run, args=(Path(run_dir), spec, adapter, job), daemon=True)
-            worker.start()
-        except Exception as exc:
-            # 规格和队列记录已创建。即使系统无法分配线程，历史页也应显示终态。
-            try:
-                message = f"推理线程启动失败（{type(exc).__name__}）"
-                with closing(RunWriter(run_dir)) as writer:
-                    writer.event({"type": "error", "phase": "startup", "status": "failed", "t": 0, "message": message})
-                    writer.status("failed", error=message)
-            finally:
-                with self._lock:
-                    job.owner.close()
-                    del self._jobs[spec["id"]]
+
+    def wait(self, rid: str) -> None:
+        with self._lock:
+            job = self._jobs.get(rid)
+        if job and job.worker:
+            job.worker.join()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            jobs = list(self._jobs)
+        for rid in jobs:
+            self.cancel(rid)
+        for rid in jobs:
+            self.wait(rid)
 
     def cancel(self, rid: str, run_dir: Path | None = None) -> bool:
         with self._lock:
@@ -209,6 +200,8 @@ class InferenceRunner:
     def _run(self, run_dir: Path, spec: dict, adapter: InferenceAdapter, job: _ActiveRun) -> None:
         try:
             asyncio.run(self._measure(run_dir, spec, adapter, job))
+        except Exception as exc:
+            finish_run(run_dir, "failed", f"推理线程异常退出（{type(exc).__name__}）", phase="worker")
         finally:
             with self._lock:
                 job.owner.close()
@@ -225,12 +218,13 @@ class InferenceRunner:
             job.loop = asyncio.get_running_loop()
             job.task = asyncio.current_task()
         try:
-            writer.status("running")
+            writer.status("running", phase="connecting")
             job.check_cancelled()
             timeout = httpx.Timeout(10.0, read=600.0)
             async with httpx.AsyncClient(**adapter.http_settings(), timeout=timeout) as client:
                 if spec["config"].get("warmup", False):
                     phase = "warmup"
+                    writer.status("running", phase=phase, read_timeout_s=timeout.read)
                     writer.event({"type": "warmup", "stage": "start", "t": 0})
                     started = time.perf_counter()
                     await adapter.warmup(client, spec)
@@ -240,6 +234,7 @@ class InferenceRunner:
                 for index in range(1, spec["config"].get("repetitions", 1) + 1):
                     job.check_cancelled()
                     trial = index
+                    writer.status("running", phase="generating", read_timeout_s=timeout.read)
                     writer.event({"type": "start", "trial": trial, "t": 0.0, "wall": time.time()})
                     started = time.perf_counter()
                     async for received_at, event in adapter.generate(client, spec):
@@ -270,4 +265,3 @@ class InferenceRunner:
                 finally:
                     writer.close()
                 writer.status(status, **({"error": message} if status == "failed" else {}))
-                self._jobs.pop(spec["id"], None)

@@ -113,8 +113,8 @@ export function SweepModal({
   }, [baselineRunId]);
 
   const selectedVar: SweepVariableOption | undefined = useMemo(
-    () => varsResp?.variables.find((v) => v.key === variableKey),
-    [varsResp, variableKey]
+    () => varsResp?.run_id === baselineRunId ? varsResp.variables.find((v) => v.key === variableKey) : undefined,
+    [baselineRunId, varsResp, variableKey]
   );
 
   useEffect(() => {
@@ -203,6 +203,8 @@ export function SweepModal({
 
   function handleBaselineChange(nextRid: string) {
     setBaselineRunId(nextRid);
+    setVarsResp(null);
+    setSubmitErr("");
     const nextQ = resolveDefaultQuestion(nextRid, false);
     setQuestionMode(nextQ.mode);
     setSelectedQuestionId(nextQ.qid);
@@ -426,7 +428,7 @@ export function SweepModal({
                             );
                           })}
                         </div>
-                        {selectedVar.type === "enum" && (
+                        {selectedVar.type === "enum" && !selectedVar.choices?.length && (
                           <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
                             <input
                               type="text"

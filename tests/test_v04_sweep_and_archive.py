@@ -282,7 +282,7 @@ def test_pytorch_training_sweep_report_and_archive_roundtrip(tmp_path: Path) -> 
     assert rep_payload["filename"] == f"latentlab_{qid}_report.md"
     md = rep_payload["markdown"]
     assert "学习率单变量梯度实验" in md
-    assert "假设成立 (supported)" in md
+    assert "数据支持猜想 (supported)" in md
     assert "学习率过大导致梯度爆炸发散" in md
     assert "单变量对照" in md
     assert "⚡ 学习率 (lr)" in md

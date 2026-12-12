@@ -1,14 +1,23 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { useQuery } from "../hooks/useQuery";
 import { api } from "../api";
 import { EChart, RUN_COLORS } from "../components/EChart";
 import {
   ConclusionBadge,
   fmtNum,
   fmtSec,
+  gradientPeakLabel,
   SourceBadge,
   StatusBadge,
 } from "../components/Formatters";
 import type { CompareResult, ExperimentMode, Question, RunRecord, RunSource } from "../types";
+
+type Draft = Pick<Question, "note" | "conclusion"> & {
+  saving?: boolean;
+  error?: string;
+  savedAt?: string;
+};
+export type QuestionDrafts = Record<string, Draft>;
 
 function groupForComparison(runs: RunRecord[]): RunRecord[][] {
   const groups = new Map<string, RunRecord[]>();
@@ -24,6 +33,8 @@ function groupForComparison(runs: RunRecord[]): RunRecord[][] {
 
 export function QuestionsView({
   questions,
+  drafts,
+  setDrafts,
   selectedId,
   onSelectQuestion,
   onNewQuestion,
@@ -36,6 +47,8 @@ export function QuestionsView({
   onRefreshGlobal,
 }: {
   questions: Question[];
+  drafts: QuestionDrafts;
+  setDrafts: Dispatch<SetStateAction<QuestionDrafts>>;
   selectedId: string | null;
   onSelectQuestion: (qid: string) => void;
   onNewQuestion: () => void;
@@ -48,58 +61,38 @@ export function QuestionsView({
   onRefreshGlobal: () => void;
 }) {
   const activeId = selectedId || questions[0]?.id || null;
-  const [detail, setDetail] = useState<{ question: Question; runs: RunRecord[] } | null>(null);
-  const [cmp, setCmp] = useState<CompareResult | null>(null);
-  const [groupId, setGroupId] = useState("");
-  const [conclusion, setConclusion] = useState("pending");
-  const [note, setNote] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [savedHint, setSavedHint] = useState("");
-
   useEffect(() => {
-    if (!activeId) {
-      setDetail(null);
-      setCmp(null);
-      return;
-    }
-    let alive = true;
-    const load = async () => {
-      const d = await api.getQuestion(activeId);
-      if (!alive) return;
-      setDetail(d);
-      setConclusion(d.question.conclusion || "pending");
-      setNote(d.question.note || "");
-    };
-    load();
-    return () => {
-      alive = false;
-    };
-  }, [activeId, questions]);
+    if (!selectedId && activeId) onSelectQuestion(activeId);
+  }, [activeId, selectedId, onSelectQuestion]);
+  const { data: detail, error, retry } = useQuery(activeId, () => api.getQuestion(activeId!), questions);
+  const [groupId, setGroupId] = useState("");
+  const local = activeId ? drafts[activeId] : undefined;
+  const newer = local?.savedAt && detail && detail.question.updated_at > local.savedAt;
+  const draft = newer ? undefined : local;
+  const note = draft?.note ?? detail?.question.note ?? "";
+  const conclusion = draft?.conclusion ?? detail?.question.conclusion ?? "pending";
+  const saving = draft?.saving;
+
+  function edit(update: Partial<Draft>) {
+    if (!activeId) return;
+    setDrafts(prev => ({ ...prev, [activeId]: { note, conclusion, ...update } }));
+  }
 
   const groups = groupForComparison(detail?.runs || []);
   const group = groups.find((g) => g.some((r) => r.spec.id === groupId)) || groups[0];
   const groupKey = (group || []).map((r) => r.spec.id + "/" + r.status.status).join(",");
-  useEffect(() => {
-    let active = true;
-    setCmp(null);
-    if (group) {
-      api.compareRuns(group.map((r) => r.spec.id)).then((c) => {
-        if (active) setCmp(c);
-      }).catch(() => { if (active) setCmp(null); });
-    }
-    return () => { active = false; };
-  }, [groupKey]);
+  const comparison = useQuery(groupKey || null, () => api.compareRuns(group.map(r => r.spec.id)));
+  const cmp = comparison.data;
 
   async function saveConclusion() {
-    if (!detail) return;
-    setSaving(true);
-    setSavedHint("");
+    if (!detail || saving) return;
+    edit({ saving: true });
     try {
-      await api.patchQuestion(detail.question.id, { conclusion, note });
-      setSavedHint("已保存结论");
+      const saved = await api.patchQuestion(detail.question.id, { conclusion, note });
+      edit({ note: saved.note, conclusion: saved.conclusion, savedAt: saved.updated_at });
       onRefreshGlobal();
-    } finally {
-      setSaving(false);
+    } catch (error) {
+      edit({ error: error instanceof Error ? error.message : String(error) });
     }
   }
 
@@ -122,27 +115,29 @@ export function QuestionsView({
           </div>
         </div>
       ) : (
-        <div className="grid" style={{ gridTemplateColumns: "310px 1fr" }}>
+        <div className="grid master-detail">
           <div className="card" style={{ alignSelf: "start" }}>
             <h3>全部问题 ({questions.length})</h3>
             {questions.map((q) => (
-              <div
+              <button
                 key={q.id}
                 className={`q-item ${q.id === activeId ? "on" : ""}`}
                 onClick={() => onSelectQuestion(q.id)}
               >
-                <div className="t">{q.title}</div>
-                <div className="meta">
+                <span className="t">{q.title}</span>
+                <span className="meta">
                   <span>{q.id}</span>
+                  {drafts[q.id] && !drafts[q.id].savedAt && <span>草稿</span>}
                   <span>{q.run_count || 0} 次运行</span>
                   <span style={{ marginLeft: "auto" }}>
                     <ConclusionBadge conclusion={q.conclusion} />
                   </span>
-                </div>
-              </div>
+                </span>
+              </button>
             ))}
           </div>
 
+          {error && <div role="alert" className="note bad">{error} <button className="btn sm" onClick={retry}>重试</button></div>}
           {detail && (
             <div>
               <div className="card">
@@ -154,7 +149,7 @@ export function QuestionsView({
                     <button
                       className="btn sm"
                       onClick={() => onExportQuestion(detail.question)}
-                      title="预览 Markdown 报告或下载离线自包含实验包 (.zip)"
+                      title="预览分享报告或下载本地备份 (.zip)"
                     >
                       ↓ 导出报告 / 实验包
                     </button>
@@ -275,12 +270,9 @@ export function QuestionsView({
                           </td>
                           <td className="num">
                             {r.spec.source !== "pytorch"
-                              ? `整轮中位数 ${fmtSec(r.summary?.aggregate?.wall_s?.median)}`
+                              ? `整轮中位数 ${fmtSec(r.summary?.aggregate?.wall_s?.median)} · n=${r.summary?.aggregate?.wall_s?.n ?? "—"}`
                               : r.spec.kind === "inference" ? `探针前向 ${fmtSec(r.summary?.probe_forward_s)}`
-                              : `最低 loss ${fmtNum(r.summary?.min_loss)} · 梯度峰值 ${fmtNum(
-                                  r.summary?.max_grad_norm,
-                                  1
-                                )}`}
+                              : `最低验证 Loss ${fmtNum(r.summary?.min_val_loss)} · ${gradientPeakLabel(r.summary)} ${fmtNum(r.summary?.max_grad_norm)}`}
                           </td>
                           <td className="num">
                             <button
@@ -297,7 +289,7 @@ export function QuestionsView({
                   </table>
                 )}
 
-                {cmp && cmp.comparison.can_overlay && (
+                {cmp && (
                   <div style={{ marginTop: 14 }}>
                     <div
                       className={`note ${
@@ -309,15 +301,17 @@ export function QuestionsView({
                     >
                       {cmp.comparison.control_message}
                     </div>
-                    <QuestionQuickChart cmp={cmp} />
+                    {cmp.comparison.can_overlay && <QuestionQuickChart cmp={cmp} />}
                   </div>
                 )}
 
+                {comparison.error && <div className="note warn" role="alert">{comparison.error} <button className="btn sm" onClick={comparison.retry}>重试</button></div>}
                 <h3 style={{ marginTop: 16 }}>实验结论与笔记</h3>
-                <div className="grid" style={{ gridTemplateColumns: "200px 1fr auto", alignItems: "start" }}>
+                <div className="grid question-editor">
                   <select
+                    aria-label="实验结论" disabled={saving}
                     value={conclusion}
-                    onChange={(e) => setConclusion(e.target.value)}
+                    onChange={(e) => edit({ conclusion: e.target.value })}
                   >
                     <option value="pending">● 待验证</option>
                     <option value="supported">✓ 数据支持猜想</option>
@@ -325,9 +319,10 @@ export function QuestionsView({
                     <option value="inconclusive">？ 尚难判断 / 需补充实验</option>
                   </select>
                   <textarea
+                    aria-label="实验笔记" disabled={saving}
                     rows={2}
                     value={note}
-                    onChange={(e) => setNote(e.target.value)}
+                    onChange={(e) => edit({ note: e.target.value })}
                     placeholder="记录观察到的现象、具体的数值证据与下一步想法…"
                   />
                   <button
@@ -338,11 +333,10 @@ export function QuestionsView({
                     {saving ? "保存中…" : "保存结论"}
                   </button>
                 </div>
-                {savedHint && (
-                  <div className="mini" style={{ color: "var(--ok)", marginTop: 4 }}>
-                    {savedHint}
-                  </div>
-                )}
+                {draft?.error && <div role="alert" className="note bad">保存失败，草稿已保留。{draft.error}</div>}
+                {draft && !saving && !draft.error && <div role="status" className="mini" style={{ marginTop: 4 }}>
+                  {draft.savedAt ? "已保存结论" : "草稿仅保存在当前窗口。关闭或重新载入前请保存。"}
+                </div>}
               </div>
             </div>
           )}

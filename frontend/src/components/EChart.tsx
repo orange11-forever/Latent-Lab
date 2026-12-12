@@ -1,19 +1,30 @@
 import { useEffect, useRef } from "react";
-import * as echarts from "echarts";
+import type { EChartsOption } from "echarts";
+import { init, use, type ECharts } from "echarts/core";
+import { BarChart, HeatmapChart, LineChart, ScatterChart } from "echarts/charts";
+import { GridComponent, LegendComponent, MarkAreaComponent, MarkPointComponent, TooltipComponent, VisualMapComponent } from "echarts/components";
+import { CanvasRenderer } from "echarts/renderers";
+
+use([BarChart, HeatmapChart, LineChart, ScatterChart, GridComponent, LegendComponent,
+  MarkAreaComponent, MarkPointComponent, TooltipComponent, VisualMapComponent, CanvasRenderer]);
 
 interface Props {
-  option: echarts.EChartsOption;
+  option: EChartsOption;
   height?: number | string;
+  onCellClick?: (params: any) => void;
 }
 
-export function EChart({ option, height = 240 }: Props) {
+export function EChart({ option, height = 240, onCellClick }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const chartRef = useRef<echarts.ECharts | null>(null);
+  const chartRef = useRef<ECharts | null>(null);
+  const clickRef = useRef(onCellClick);
+  clickRef.current = onCellClick;
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const chart = echarts.init(el, undefined, { renderer: "canvas" });
+    const chart = init(el, undefined, { renderer: "canvas" });
+    chart.on("click", event => clickRef.current?.(event));
     chartRef.current = chart;
     const ro = new ResizeObserver(() => chart.resize());
     ro.observe(el);

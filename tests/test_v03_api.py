@@ -184,6 +184,7 @@ def test_old_diverged_metrics_can_be_served_as_json(tmp_path):
 
 def test_authenticated_workbench_accepts_local_browser_origins(tmp_path, monkeypatch):
     monkeypatch.setenv("LATENTLAB_OPENAI_API_KEY", "test-only")
+    monkeypatch.setenv("LATENTLAB_DEV_ORIGINS", "http://localhost:5173")
     client = TestClient(create_app(tmp_path))
     assert client.get("/api/runs", headers={"Origin": "http://localhost:5173"}).status_code == 200
     blocked = client.get("/api/runs", headers={"Origin": "https://unrelated.example"})

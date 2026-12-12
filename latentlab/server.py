@@ -6,22 +6,28 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import threading
 import time
 import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import SpooledTemporaryFile
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from . import __version__
+from . import archive
 from .archive import export_question_zip, export_run_zip, generate_question_report_md, import_bundle_zip
 from .compare import compare_runs
 from .inference import EndpointChanged, InferenceRegistry, InferenceRunner, RunOwnedElsewhere
@@ -117,6 +123,10 @@ class TrainRunRequest(BaseModel):
     lr: float = 1e-3
     lr_schedule: Literal["constant", "linear", "cosine"] = "constant"
     batch_sampler: Literal["all_windows", "legacy_v02"] = "all_windows"
+    data_split: Literal["grouped_v1", "legacy_v1"] | None = None
+    validation_mode: Literal["fixed_v1", "legacy_v1"] | None = None
+    val_seed: int | None = None
+    val_samples: int | None = Field(default=None, ge=1, le=4096)
     batch_size: int = 64
     block_size: int = 128
     steps: int = 600
@@ -135,6 +145,7 @@ class TrainRunRequest(BaseModel):
 class ProbeRunRequest(BaseModel):
     model_source: str = "hf_hub"
     model_ref: str | None = None
+    model_sha256: str | None = None
     revision: str | None = None
     hf_endpoint: str | None = None
     cache_dir: str | None = None
@@ -209,22 +220,55 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         default_hf_endpoint_fn=lambda: _load_settings()["hf_endpoint"],
     )
 
-    app = FastAPI(title="Latent Lab API", version=__version__)
-    authenticated = bool(os.environ.get("LATENTLAB_OPENAI_API_KEY"))
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await run_in_threadpool(sweep_mgr.close)
+            store.close()
+
+    app = FastAPI(title="Latent Lab API", version=__version__, lifespan=lifespan)
+    dev_origins = {v.strip().rstrip("/") for v in os.environ.get("LATENTLAB_DEV_ORIGINS", "").split(",")}
+    dev_origins = {v for v in dev_origins if re.fullmatch(LOCAL_BROWSER_ORIGIN, v)}
+    session_token = secrets.token_urlsafe(32)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[] if authenticated else ["*"],
-        allow_origin_regex=LOCAL_BROWSER_ORIGIN if authenticated else None,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=sorted(dev_origins),
+        allow_methods=["GET", "POST", "PATCH"],
+        allow_headers=["Content-Type", "X-LatentLab-Session"],
     )
-    if authenticated:
-        @app.middleware("http")
-        async def check_browser_origin(request: Request, call_next):
-            origin = request.headers.get("origin")
-            if request.url.path.startswith("/api/") and origin and not re.fullmatch(LOCAL_BROWSER_ORIGIN, origin):
-                return JSONResponse({"detail": "请从本机工作台访问已配置凭据的推理服务"}, status_code=403)
-            return await call_next(request)
+
+    @app.middleware("http")
+    async def check_browser_origin(request: Request, call_next):
+        origin = request.headers.get("origin")
+        site = request.headers.get("sec-fetch-site")
+        local = f"{request.url.scheme}://{request.headers.get('host', '')}"
+        bound_host = (request.scope.get("server") or (None,))[0]
+        if not re.fullmatch(LOCAL_BROWSER_ORIGIN, local) and request.url.hostname != bound_host:
+            return JSONResponse({"detail": "仅支持本机工作台地址"}, status_code=403)
+        if request.url.path.startswith("/api/"):
+            if (origin and origin != local and origin not in dev_origins) or (
+                not origin and site in {"cross-site", "same-site"}
+            ):
+                return JSONResponse({"detail": "请从本机工作台访问"}, status_code=403)
+            if (origin or site) and request.method not in {"GET", "HEAD", "OPTIONS"}:
+                value = request.headers.get("x-latentlab-session", "")
+                if not secrets.compare_digest(value.encode(), session_token.encode()):
+                    return JSONResponse({"detail": "请刷新工作台会话", "code": "session_expired"}, status_code=403)
+        return await call_next(request)
+
+    @app.get("/api/health")
+    def health():
+        return {"ok": True, "version": __version__}
+
+    @app.get("/api/session")
+    def browser_session():
+        return JSONResponse({"token": session_token}, headers={"Cache-Control": "no-store"})
+
+    @app.exception_handler(RunOwnedElsewhere)
+    async def owned_elsewhere(request: Request, exc: RunOwnedElsewhere):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
 
     app.state.store = store
     app.state.inference_backends = backends
@@ -369,16 +413,15 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         question_id: str | None = None,
         source: str | None = None,
         kind: str | None = None,
+        limit: int | None = Query(default=None, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0),
     ) -> list[dict[str, Any]]:
-        runs = store.list_runs(question_id=question_id)
-        if source:
-            runs = [r for r in runs if r["spec"]["source"] == source]
-        if kind:
-            runs = [r for r in runs if r["spec"].get("kind") == kind]
-        return runs
+        sweep_mgr.recover_if_idle()
+        return store.list_runs(question_id, source=source, kind=kind, limit=limit, offset=offset)
 
     @app.get("/api/runs/{rid}")
     def api_get_run(rid: str) -> dict[str, Any]:
+        sweep_mgr.recover_if_idle()
         try:
             run = store.get_run(rid, with_summary=False)
             events, next_offset = store.read_events(rid, 0)
@@ -393,6 +436,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/runs/{rid}/events")
     def api_poll_events(rid: str, offset: int = 0) -> dict[str, Any]:
+        sweep_mgr.recover_if_idle()
         try:
             new_events, next_offset = store.read_events(rid, offset)
             st = store.status(rid)
@@ -467,8 +511,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
         label = body.label or f"{body.model} · {len(body.prompt)} 字"
         meta = {"question_id": body.question_id or None, "label": label, "note": ""}
-        spec = store.create_run(spec_body, meta)
-        inference_runner.start(store.run_dir(spec["id"]), spec)
+        spec = sweep_mgr.submit(spec_body, meta)
         if body.question_id:
             try:
                 store.update_question(body.question_id, {})
@@ -506,8 +549,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
         label = body.label or f"lr={body.lr:g} · {body.steps}步"
         meta = {"question_id": body.question_id or None, "label": label, "note": ""}
-        spec = store.create_run(spec_body, meta)
-        train_mgr.start(store.run_dir(spec["id"]), spec, custom_text=custom_text)
+        spec = sweep_mgr.submit(spec_body, meta, custom_text=custom_text)
         if body.question_id:
             try:
                 store.update_question(body.question_id, {})
@@ -532,8 +574,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
         label = body.label or f"探针 · {spec_body['model']['name']} · {len(body.prompt.strip())} 字"
         meta = {"question_id": body.question_id or None, "label": label, "note": ""}
-        spec = store.create_run(spec_body, meta)
-        probe_mgr.start(store.run_dir(spec["id"]), spec)
+        spec = sweep_mgr.submit(spec_body, meta)
         if body.question_id:
             try:
                 store.update_question(body.question_id, {})
@@ -544,19 +585,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.post("/api/runs/{rid}/cancel")
     def api_cancel_run(rid: str) -> dict[str, Any]:
         try:
-            run = store.get_run(rid, with_summary=False)
+            sweep_mgr.cancel_run(rid)
+            return store.get_run(rid)
         except KeyError as e:
             raise HTTPException(404, f"找不到运行 {rid}") from e
-        if run["spec"]["source"] != "pytorch":
-            try:
-                inference_runner.cancel(rid, store.run_dir(rid))
-            except RunOwnedElsewhere as e:
-                raise HTTPException(409, str(e)) from e
-        elif run["spec"].get("kind") == "inference":
-            probe_mgr.cancel(rid, store.run_dir(rid))
-        else:
-            train_mgr.cancel(rid, store.run_dir(rid))
-        return store.get_run(rid)
 
     @app.get("/api/runs/{rid}/replay")
     def api_replay(rid: str) -> dict[str, Any]:
@@ -580,7 +612,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def api_probe_overview(rid: str) -> dict[str, Any]:
         try:
             rdir = store.run_dir(rid)
-            return read_probe_overview(rdir)
+            # Pre-fix imports may still contain the original run ID in this derived file.
+            return archive.local_probe_overview(read_probe_overview(rdir), read_json(rdir / "spec.json"))
         except (KeyError, FileNotFoundError) as e:
             raise HTTPException(404, str(e)) from e
 
@@ -666,14 +699,18 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/sweeps/variables/{rid}")
     def api_sweep_variables(rid: str) -> dict[str, Any]:
         try:
-            run = store.get_run(rid, with_summary=False)
+            run = store.get_run(rid, with_summary=True)
         except KeyError as e:
             raise HTTPException(404, f"找不到运行 {rid}") from e
         return available_sweep_variables(run)
 
     @app.get("/api/sweeps")
-    def api_list_sweeps(question_id: str | None = None) -> list[dict[str, Any]]:
-        return sweep_mgr.list_sweeps(question_id=question_id)
+    def api_list_sweeps(
+        question_id: str | None = None,
+        limit: int | None = Query(default=None, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0),
+    ) -> list[dict[str, Any]]:
+        return sweep_mgr.list_sweeps(question_id=question_id, limit=limit, offset=offset)
 
     @app.post("/api/sweeps")
     def api_create_sweep(body: SweepCreateRequest) -> dict[str, Any]:
@@ -688,6 +725,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             )
         except KeyError as e:
             raise HTTPException(404, f"找不到关联记录：{e}") from e
+        except RunOwnedElsewhere:
+            raise
         except (ValueError, RuntimeError) as e:
             raise HTTPException(400, str(e)) from e
 
@@ -707,9 +746,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     # ---------- 离线报告与归档导出/导入 ----------
     @app.get("/api/questions/{qid}/report.md")
-    def api_question_report_md(qid: str, download: bool = False):
+    def api_question_report_md(qid: str, download: bool = False, share: bool = False):
         try:
-            md = generate_question_report_md(store, qid)
+            md = generate_question_report_md(store, qid, share=share)
         except KeyError as e:
             raise HTTPException(404, f"找不到问题 {qid}") from e
         filename = f"latentlab_{qid}_report.md"
@@ -720,6 +759,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 headers={"Content-Disposition": f'attachment; filename="{filename}"'},
             )
         return {"question_id": qid, "filename": filename, "markdown": md}
+
+    @app.exception_handler(archive.BundleTooLarge)
+    async def oversized_bundle(request: Request, exc: archive.BundleTooLarge):
+        return JSONResponse({"detail": str(exc)}, status_code=413)
 
     @app.get("/api/questions/{qid}/export.zip")
     def api_export_question_zip(qid: str, include_artifacts: bool = True) -> Response:
@@ -749,23 +792,46 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/archive/import")
     async def api_import_archive(request: Request) -> dict[str, Any]:
-        ct = (request.headers.get("content-type") or "").lower()
-        raw: bytes | None = None
-        if ct.startswith("multipart/form-data"):
-            try:
-                form = await request.form()
-                for val in form.values():
-                    if hasattr(val, "read"):
-                        raw = await val.read()
-                        break
-            except Exception:  # noqa: BLE001
-                raw = None
-        if raw is None:
-            raw = await request.body()
+        # Count the incoming bytes before ZIP parsing, including chunked uploads.
+        multipart = request.headers.get("content-type", "").lower().startswith("multipart/form-data")
+        size_limit = archive.MAX_ZIP_BYTES + (64 * 1024 if multipart else 0)
+        message = "实验包超过导入上限，请按运行分别导出或去掉权重"
+        declared = request.headers.get("content-length")
+        if declared and declared.isdecimal() and int(declared) > size_limit:
+            raise archive.BundleTooLarge(message)
+
+        async def chunks():
+            size = 0
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > size_limit:
+                    raise MultiPartException(message)
+                yield chunk
+
         try:
-            return import_bundle_zip(store, raw)
-        except (ValueError, zipfile.BadZipFile) as e:
+            if multipart:
+                form = await MultiPartParser(request.headers, chunks(), max_files=1, max_fields=8).parse()
+                try:
+                    upload = next((v for v in form.values() if hasattr(v, "file")), None)
+                    if not upload:
+                        raise ValueError("缺少实验包文件")
+                    if upload.size and upload.size > archive.MAX_ZIP_BYTES:
+                        raise archive.BundleTooLarge(message)
+                    return await run_in_threadpool(import_bundle_zip, store, upload.file)
+                finally:
+                    await form.close()
+            with SpooledTemporaryFile(max_size=4 * 1024 * 1024) as raw:
+                async for chunk in chunks():
+                    await run_in_threadpool(raw.write, chunk)
+                return await run_in_threadpool(import_bundle_zip, store, raw)
+        except archive.BundleTooLarge:
+            raise
+        except MultiPartException as e:
+            raise HTTPException(413 if e.message == message else 400, e.message) from e
+        except (ValueError, zipfile.BadZipFile, UnicodeDecodeError) as e:
             raise HTTPException(400, str(e)) from e
+        except OSError as e:
+            raise HTTPException(507, "导入失败，请检查可用磁盘空间和写入权限") from e
 
     # ---------- 静态前端挂载 ----------
     if web_dir.is_dir() and (web_dir / "index.html").exists():

@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import * as echarts from "echarts";
+import { useEffect, useMemo, useState } from "react";
+import type * as echarts from "echarts";
+import { format } from "echarts/core";
+import { useQuery } from "../hooks/useQuery";
 import { api } from "../api";
 import { EChart } from "../components/EChart";
 import {
@@ -10,62 +12,20 @@ import {
   StatusBadge,
 } from "../components/Formatters";
 import type {
-  AttentionSlice,
   ProbeOverview,
   ProbeToken,
   RunRecord,
-  TokenDrilldown,
 } from "../types";
 
 type HeadMetricKey = "norm_entropy" | "bos_mass" | "prev_mass";
 
-function ClickableEChart({
-  option,
-  height = 280,
-  onCellClick,
-}: {
-  option: echarts.EChartsOption;
-  height?: number | string;
-  onCellClick?: (params: any) => void;
-}) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const chartRef = useRef<echarts.ECharts | null>(null);
-  const clickRef = useRef(onCellClick);
-  clickRef.current = onCellClick;
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const chart = echarts.init(el, undefined, { renderer: "canvas" });
-    chartRef.current = chart;
-    chart.on("click", (params) => {
-      if (clickRef.current) clickRef.current(params);
-    });
-    const ro = new ResizeObserver(() => chart.resize());
-    ro.observe(el);
-    return () => {
-      ro.disconnect();
-      chart.dispose();
-      chartRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!chartRef.current) return;
-    chartRef.current.setOption(
-      {
-        backgroundColor: "transparent",
-        textStyle: {
-          fontFamily: '"Microsoft YaHei UI", "Segoe UI", sans-serif',
-          color: "#8a95a5",
-        },
-        ...option,
-      },
-      { notMerge: true, lazyUpdate: true }
-    );
-  }, [option]);
-
-  return <div ref={containerRef} style={{ width: "100%", height }} />;
+function SliceNotice({ error, retry, label }: { error?: string; retry: () => void; label: string }) {
+  if (!error) return <div role="status" className="mini">正在读取 {label}…</div>;
+  return (
+    <div className="note bad" role="alert">
+      {label} 读取失败。{error} <button className="btn sm" onClick={retry}>重试</button>
+    </div>
+  );
 }
 
 function formatTokenChipText(tok: ProbeToken): string {
@@ -82,136 +42,54 @@ function formatAxisToken(tok: ProbeToken): string {
   return `${tok.index}:${clipped}`;
 }
 
-export function ProbeInspector({
-  runId,
-  run,
-  embedded = false,
-  onCloneRun,
-  onOpenRun,
-}: {
+interface InspectorProps {
   runId: string;
   run?: RunRecord | null;
   embedded?: boolean;
   onCloneRun?: (run: RunRecord) => void;
   onOpenRun?: (rid: string) => void;
-}) {
-  const [overview, setOverview] = useState<ProbeOverview | null>(null);
-  const [loadingOverview, setLoadingOverview] = useState<boolean>(true);
-  const [err, setErr] = useState<string>("");
+}
 
-  const [selectedLayer, setSelectedLayer] = useState<number>(0);
-  const [selectedHead, setSelectedHead] = useState<number>(0);
-  const [selectedPos, setSelectedPos] = useState<number>(0);
-  const [headMetric, setHeadMetric] = useState<HeadMetricKey>("norm_entropy");
-  const [selectedStepIdx, setSelectedStepIdx] = useState<number>(0);
-
-  const [attnSlice, setAttnSlice] = useState<AttentionSlice | null>(null);
-  const [tokenDrill, setTokenDrill] = useState<TokenDrilldown | null>(null);
-
-  // 1. 加载探针总览
-  useEffect(() => {
-    let alive = true;
-    setLoadingOverview(true);
-    setErr("");
-    setOverview(null);
-    setAttnSlice(null);
-    setTokenDrill(null);
-
-    api
-      .getProbeOverview(runId)
-      .then((ov) => {
-        if (!alive) return;
-        setOverview(ov);
-        const midLayer = Math.min(
-          Math.max(0, Math.floor(ov.model.n_layer / 2)),
-          Math.max(0, ov.model.n_layer - 1)
-        );
-        const initPos = Math.max(
-          0,
-          Math.min(ov.total_len - 1, ov.prompt_len > 0 ? ov.prompt_len - 1 : ov.total_len - 1)
-        );
-        setSelectedLayer(midLayer);
-        setSelectedHead(0);
-        setSelectedPos(initPos);
-        setSelectedStepIdx(0);
-      })
-      .catch((e: any) => {
-        if (!alive) return;
-        setErr(e.message || String(e));
-      })
-      .finally(() => {
-        if (alive) setLoadingOverview(false);
-      });
-
-    return () => {
-      alive = false;
-    };
-  }, [runId]);
-
-  // 2. 加载当前 (layer, head) 注意力矩阵切片
-  useEffect(() => {
-    if (!overview) return;
-    let alive = true;
-    api
-      .getProbeAttention(runId, selectedLayer, selectedHead)
-      .then((sl) => {
-        if (alive) setAttnSlice(sl);
-      })
-      .catch(() => {
-        // ignore transient error
-      });
-    return () => {
-      alive = false;
-    };
-  }, [runId, overview?.run_id, selectedLayer, selectedHead]);
-
-  // 3. 加载当前选中 token 的跨层轨迹与头分布下钻
-  useEffect(() => {
-    if (!overview) return;
-    let alive = true;
-    api
-      .getProbeToken(runId, selectedPos, selectedLayer)
-      .then((td) => {
-        if (alive) setTokenDrill(td);
-      })
-      .catch(() => {
-        // ignore transient error
-      });
-    return () => {
-      alive = false;
-    };
-  }, [runId, overview?.run_id, selectedPos, selectedLayer]);
-
-  const queryRowWeights = useMemo(() => {
-    if (!overview) return [];
-    if (attnSlice && attnSlice.matrix[selectedPos]) {
-      return attnSlice.matrix[selectedPos];
-    }
-    if (tokenDrill && tokenDrill.heads_weights_at_layer?.[selectedHead]) {
-      return tokenDrill.heads_weights_at_layer[selectedHead];
-    }
-    return [];
-  }, [overview, attnSlice, tokenDrill, selectedPos, selectedHead]);
-
-  if (loadingOverview) {
-    return (
-      <div className="card">
-        正在加载 {runId} 的注意力张量与层激活快照…
-      </div>
-    );
+export function ProbeInspector(props: InspectorProps) {
+  const { runId } = props;
+  const overview = useQuery(runId, () => api.getProbeOverview(runId));
+  if (!overview.data) {
+    return <div className="card"><SliceNotice {...overview} label={`${runId} 探针概览`} /></div>;
   }
+  return <InspectorBody key={runId} {...props} overview={overview.data} />;
+}
 
-  if (err || !overview) {
-    return (
-      <div className="card">
-        <div className="note bad">
-          无法读取探针数据：{err || "未知错误"}
-        </div>
-      </div>
-    );
-  }
-
+function InspectorBody({ runId, run, embedded, onCloneRun, onOpenRun, overview }:
+  InspectorProps & { overview: ProbeOverview }) {
   const m = overview.model;
+  const [selectedLayer, setSelectedLayer] = useState(Math.floor(m.n_layer / 2));
+  const [selectedHead, setSelectedHead] = useState(0);
+  const [selectedPos, setSelectedPos] = useState(Math.max(0, (overview.prompt_len || overview.total_len) - 1));
+  const [headMetric, setHeadMetric] = useState<HeadMetricKey>("norm_entropy");
+  const [selectedStepIdx, setSelectedStepIdx] = useState(0);
+  const headKey = `${runId}/${selectedLayer}/${selectedHead}`;
+  const positionKey = `${runId}/${selectedLayer}/${selectedPos}`;
+  const attention = useQuery(headKey, async () => {
+    const result = await api.getProbeAttention(runId, selectedLayer, selectedHead);
+    if ((result.run_id && result.run_id !== runId) || result.layer !== selectedLayer ||
+        result.head !== selectedHead || result.seq_len !== overview.tokens.length) {
+      throw new Error("返回的注意力数据与所选运行、层或头不匹配");
+    }
+    return result;
+  });
+  const tokenQuery = useQuery(positionKey, async () => {
+    const result = await api.getProbeToken(runId, selectedPos, selectedLayer);
+    if ((result.run_id && result.run_id !== runId) || result.pos !== selectedPos ||
+        result.selected_layer !== selectedLayer || result.token.index !== selectedPos) {
+      throw new Error("返回的 token 数据与所选运行、层或位置不匹配");
+    }
+    return result;
+  });
+  const attnSlice = attention.data;
+  const tokenDrill = tokenQuery.data;
+  const queryRowWeights = attnSlice?.matrix[selectedPos] ?? [];
+  const origin = overview.origin_run_id ?? run?.spec.origin_id ?? (overview.run_id !== runId ? overview.run_id : null);
+  const resolved = overview.resolved ?? run?.summary.resolved;
   const revDisplay = m.commit_hash
     ? `commit ${m.commit_hash.slice(0, 10)}`
     : m.fingerprint
@@ -263,8 +141,8 @@ export function ProbeInspector({
         const kTok = overview.tokens[kIdx];
         return [
           `<b>L${selectedLayer} · H${selectedHead}</b>`,
-          `查询位置 (Query #${qIdx}): <b>${qTok ? formatTokenChipText(qTok) : qIdx}</b>`,
-          `关注位置 (Key #${kIdx}): <b>${kTok ? formatTokenChipText(kTok) : kIdx}</b>`,
+          `查询位置 (Query #${qIdx}): <b>${qTok ? format.encodeHTML(formatTokenChipText(qTok)) : qIdx}</b>`,
+          `关注位置 (Key #${kIdx}): <b>${kTok ? format.encodeHTML(formatTokenChipText(kTok)) : kIdx}</b>`,
           `注意力权重: <b>${(w * 100).toFixed(2)}%</b> (${w.toFixed(4)})`,
           `<span style="color:#8a95a5;font-size:11px">点击切换查询 token 到 #${qIdx}</span>`,
         ].join("<br/>");
@@ -353,7 +231,7 @@ export function ProbeInspector({
         const item = Array.isArray(params) ? params[0] : params;
         const pair = attendedPairs[item.dataIndex];
         if (!pair) return "";
-        return `位置 #${pair.tok.index}「${formatTokenChipText(pair.tok)}」<br/>权重: <b>${(
+        return `位置 #${pair.tok.index}「${format.encodeHTML(formatTokenChipText(pair.tok))}」<br/>权重: <b>${(
           pair.weight * 100
         ).toFixed(2)}%</b>`;
       },
@@ -454,8 +332,7 @@ export function ProbeInspector({
 
   // 当前层各头对 selectedPos 的熵小格子
   const posLayerEntropies =
-    tokenDrill?.head_entropies_at_pos?.[selectedLayer] ||
-    (overview.head_summary[selectedLayer] || []).map((hs) => hs.norm_entropy);
+    tokenDrill?.head_entropies_at_pos?.[selectedLayer] ?? [];
   const maxPosEnt = Math.max(1, ...posLayerEntropies);
 
   // ==================== 面板 3A：全局 Layer × Head 矩阵热力图 ====================
@@ -638,7 +515,7 @@ export function ProbeInspector({
       >
         <SourceBadge source="pytorch" kind="inference" />
         <span>
-          运行 <strong style={{ color: "var(--text)" }}>{overview.run_id}</strong>
+          运行 <strong style={{ color: "var(--text)" }}>{runId}</strong>
         </span>
         <span>·</span>
         <span>
@@ -665,16 +542,26 @@ export function ProbeInspector({
           </button>
         )}
         {!embedded && onOpenRun && (
-          <button className="btn sm" onClick={() => onOpenRun(overview.run_id)}>
+          <button className="btn sm" onClick={() => onOpenRun(runId)}>
             运行记录详情 →
           </button>
         )}
       </div>
 
       <div className="note info" style={{ marginBottom: 12 }}>
-        <b>出处与链路隔离声明：</b>这张图来自独立的 PyTorch 推理运行，绝不代表 Ollama 同名模型的内部状态。（当前数据出自{" "}
-        <code>{overview.run_id}</code> · <code>{m.name}</code> @ {revDisplay} ·{" "}
-        <code>eager attention</code> · {m.dtype} · {m.device}）
+        <b>数据来源</b> {runId}{origin && origin !== runId && ` （原编号 ${origin}）`} · 独立 PyTorch 探针。该数据仅反映本次运行。
+        <div>
+          请求精度 {run?.spec.config.dtype ?? "未知"} · 实际精度 {resolved?.dtype ?? m.dtype ?? "未知"} ·
+          实际设备 {resolved?.device ?? m.device ?? "未知"} ·
+          对话模板 {resolved?.apply_chat_template == null ? "未知" : resolved.apply_chat_template ? "已应用" : "未应用"} ·
+          {resolved?.truncated == null ? "截断情况未知" : resolved.truncated ? "已截断" : "未截断"}
+          {resolved?.original_prompt_tokens != null && `（输入 ${resolved.original_prompt_tokens} → ${overview.prompt_len} token）`}
+          {resolved?.max_seq_len != null && ` · 有效序列上限 ${resolved.max_seq_len}`}
+          {resolved?.max_new_tokens != null && ` · 生成上限 ${resolved.max_new_tokens}`}
+          {resolved?.dropped_chars > 0 && ` · 忽略 ${resolved.dropped_chars} 个字符`}
+          {resolved?.input_sha256 && <span title={resolved.input_sha256}> · 输入 SHA-256 {resolved.input_sha256.slice(0, 12)}</span>}
+          {" "}· 采集 {fmtSec(overview.timing.capture_s)}
+        </div>
       </div>
 
       {/* 交互式 Token 条带 */}
@@ -707,7 +594,7 @@ export function ProbeInspector({
           </span>
         </div>
 
-        <div className="tokens">
+        <div className="tokens" role="group" aria-label="查询位置，使用方向键选择 token">
           {overview.tokens.map((tok) => {
             const isSel = tok.index === selectedPos;
             const isMasked = tok.index > selectedPos;
@@ -718,9 +605,24 @@ export function ProbeInspector({
                 : 0;
 
             return (
-              <span
+              <button
+                type="button"
                 key={tok.index}
-                className={`tok ${tok.is_generated ? "gen" : ""} ${
+                aria-pressed={isSel}
+                tabIndex={isSel ? 0 : -1}
+                onKeyDown={event => {
+                  const moves: Record<string, number> = {
+                    ArrowLeft: tok.index - 1, ArrowUp: tok.index - 1, Home: 0,
+                    ArrowRight: tok.index + 1, ArrowDown: tok.index + 1, End: seqLen - 1,
+                  };
+                  const next = moves[event.key];
+                  if (next == null) return;
+                  event.preventDefault();
+                  if (next < 0 || next >= seqLen) return;
+                  setSelectedPos(next);
+                  (event.currentTarget.parentElement?.children[next] as HTMLButtonElement)?.focus();
+                }}
+                className={`tok ${tok.is_generated ? "generated" : ""} ${
                   isMasked ? "masked" : ""
                 } ${isSel ? "sel" : ""}`}
                 style={
@@ -738,17 +640,17 @@ export function ProbeInspector({
                 title={`#${tok.index} | id=${tok.id} | raw=${tok.raw_token} | ${
                   tok.is_generated ? "模型生成" : "提示词输入"
                 }${
-                  !isMasked
+                  isMasked ? " | 位于查询位置之后（因果遮罩）" : attnSlice
                     ? ` | L${selectedLayer}H${selectedHead} 注意力权重=${(
                         w * 100
                       ).toFixed(2)}%`
-                    : " | 位于查询位置之后（因果遮罩）"
+                    : " | 暂无注意力读数"
                 }`}
                 onClick={() => setSelectedPos(tok.index)}
               >
                 <span className="tok-idx">{tok.index}</span>
                 <span>{formatTokenChipText(tok)}</span>
-              </span>
+              </button>
             );
           })}
         </div>
@@ -762,7 +664,7 @@ export function ProbeInspector({
             <span className="r sel-row">
               <span>层</span>
               <select
-                value={selectedLayer}
+                aria-label="注意力层" value={selectedLayer}
                 onChange={(e) => setSelectedLayer(Number(e.target.value))}
               >
                 {Array.from({ length: m.n_layer }, (_, l) => (
@@ -773,7 +675,7 @@ export function ProbeInspector({
               </select>
               <span>头</span>
               <select
-                value={selectedHead}
+                aria-label="注意力头" value={selectedHead}
                 onChange={(e) => setSelectedHead(Number(e.target.value))}
               >
                 {Array.from({ length: m.n_head }, (_, h) => (
@@ -822,7 +724,8 @@ export function ProbeInspector({
             </div>
           )}
 
-          <ClickableEChart
+          {!attnSlice ? <SliceNotice {...attention} label={`L${selectedLayer} H${selectedHead}`} /> : <EChart
+            key={headKey}
             option={attnHeatOption}
             height={attnHeatmapHeight}
             onCellClick={(params) => {
@@ -831,7 +734,7 @@ export function ProbeInspector({
                 setSelectedPos(qIdx);
               }
             }}
-          />
+          />}
           <div className="mini" style={{ marginTop: 4 }}>
             行：查询 token (Query) · 列：被看的 token (Key) · 右上三角深暗区域为因果遮罩（不可见未来位置）· 点击任意格切换查询位置
           </div>
@@ -846,10 +749,11 @@ export function ProbeInspector({
               L{selectedLayer} · H{selectedHead}
             </span>
           </h3>
-          <EChart
+          {attnSlice && <EChart
+            key={`${headKey}/${selectedPos}`}
             option={barOption}
             height={Math.max(150, attendedPairs.length * 22 + 34)}
-          />
+          />}
 
           <h3 style={{ marginTop: 12 }}>
             <span>
@@ -857,7 +761,7 @@ export function ProbeInspector({
             </span>
             <span className="r mini">点击切换头 · 越亮越集中</span>
           </h3>
-          <div
+          {!tokenDrill ? <SliceNotice {...tokenQuery} label={`L${selectedLayer} · token #${selectedPos}`} /> : <div
             className="hgrid"
             style={{
               gridTemplateColumns: `repeat(${Math.min(m.n_head, 8)}, 1fr)`,
@@ -869,7 +773,8 @@ export function ProbeInspector({
               const focus = Math.max(0, Math.min(1, 1 - ent / maxPosEnt));
               const light = Math.round(14 + focus * 38);
               return (
-                <div
+                <button
+                  type="button" aria-pressed={h === selectedHead}
                   key={h}
                   className={`hcell ${h === selectedHead ? "sel" : ""}`}
                   style={{ background: `hsl(28, 78%, ${light}%)` }}
@@ -880,17 +785,17 @@ export function ProbeInspector({
                 >
                   <span style={{ opacity: 0.7 }}>H{h}</span>
                   <span>{ent.toFixed(2)}</span>
-                </div>
+                </button>
               );
             })}
-          </div>
+          </div>}
 
           <h3>
             <span>
               「{selectedTokenDisplay}」(#{selectedPos}) 跨层隐藏状态范数与被关注度
             </span>
           </h3>
-          <EChart option={tokenLayerOption} height={175} />
+          {tokenDrill && <EChart key={positionKey} option={tokenLayerOption} height={175} />}
         </div>
       </div>
 
@@ -910,7 +815,7 @@ export function ProbeInspector({
               </select>
             </span>
           </h3>
-          <ClickableEChart
+          <EChart
             option={lhOption}
             height={Math.min(340, Math.max(220, m.n_layer * 13 + 60))}
             onCellClick={(params) => {
@@ -1185,7 +1090,7 @@ export function InternalsView({
           >
             <span className="mini">选择要探查的 PyTorch 推理运行：</span>
             <select
-              value={selectedRunId}
+              aria-label="探针运行" value={selectedRunId}
               onChange={(e) => setSelectedRunId(e.target.value)}
               style={{ minWidth: 300 }}
             >

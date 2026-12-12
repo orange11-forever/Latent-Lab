@@ -130,6 +130,7 @@ export interface Question {
 
 export interface RunSpec {
   id: string;
+  origin_id?: string;
   seq: number;
   created_at: string;
   source: RunSource;
@@ -154,6 +155,7 @@ export interface RunStatus {
   error?: string;
   idle_seconds?: number;
   stall_reason?: string;
+  progress_delayed?: boolean;
   last_step?: number;
 }
 
@@ -190,6 +192,8 @@ export interface RunEvent {
   channel?: "response" | "thinking" | string;
   text?: string;
   stage?: string;
+  tensor_bytes?: number;
+  device_bytes?: number;
   stats?: Record<string, any>;
   loss?: number;
   val_loss?: number;
@@ -268,6 +272,8 @@ export interface LocalModelValidation {
   vocab_size: number;
   weight_files: string[];
   fingerprint: string;
+  sha256?: string;
+  context_length?: number;
   error?: string;
 }
 
@@ -284,6 +290,7 @@ export interface CharSnapshotItem {
 export interface StartProbeRunRequest {
   model_source: "hf_hub" | "local_dir" | "char_snapshot";
   model_ref?: string;
+  model_sha256?: string;
   hf_endpoint?: string;
   revision?: string;
   cache_dir?: string | null;
@@ -346,6 +353,21 @@ export interface ProbeStepPrediction {
 
 export interface ProbeOverview {
   run_id: string;
+  origin_run_id?: string;
+  resolved?: {
+    dtype?: string;
+    device?: string;
+    fingerprint?: string;
+    commit_hash?: string;
+    apply_chat_template?: boolean;
+    prompt_tokens?: number;
+    original_prompt_tokens?: number;
+    truncated?: boolean;
+    input_sha256?: string;
+    max_seq_len?: number;
+    max_new_tokens?: number;
+    dropped_chars?: number;
+  };
   source: string;
   kind: string;
   model: {
@@ -369,6 +391,7 @@ export interface ProbeOverview {
   timing: {
     load_s: number;
     probe_forward_s: number;
+    capture_s?: number;
     generate_s: number;
     total_s: number;
   };
@@ -379,6 +402,7 @@ export interface ProbeOverview {
 }
 
 export interface AttentionSlice {
+  run_id?: string;
   layer: number;
   head: number;
   n_layer: number;
@@ -391,6 +415,7 @@ export interface AttentionSlice {
 }
 
 export interface TokenDrilldown {
+  run_id?: string;
   pos: number;
   token: ProbeToken;
   tokens_up_to_pos: ProbeToken[];
@@ -437,6 +462,11 @@ export interface SweepItem {
   error?: string | null;
   primary_metric?: number | null;
   secondary_metric?: number | null;
+  sample_count?: number | null;
+  val_every?: number | null;
+  val_count?: number | null;
+  extrema_scope?: "all_steps" | "recorded_points";
+  comparison?: SweepRecord["comparison"];
 }
 
 export interface SweepRecord {
@@ -444,7 +474,10 @@ export interface SweepRecord {
   title: string;
   created_at: string;
   updated_at: string;
-  baseline_run_id: string;
+  baseline_run_id: string | null;
+  origin_baseline_run_id?: string;
+  cancel_requested?: boolean;
+  error?: string | null;
   question_id?: string | null;
   source: string;
   kind: string;
@@ -477,4 +510,6 @@ export interface ArchiveImportResponse {
   question_id: string | null;
   run_ids: string[];
   id_map: Record<string, string>;
+  warnings?: string[];
+  sweep_ids?: string[];
 }

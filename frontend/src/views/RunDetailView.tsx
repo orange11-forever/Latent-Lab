@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { RunBackupModal } from "../components/ArchiveModal";
+import { activeStatus, useLiveRun } from "../hooks/useLiveRun";
 import { api } from "../api";
 import { EChart } from "../components/EChart";
 import { InferenceRunDetails } from "../components/InferenceRunDetails";
@@ -7,6 +9,8 @@ import {
   fmtNum,
   fmtSec,
   ProvenanceBar,
+  gradientPeakLabel,
+  validationInfo,
   snapshotMeasurements,
   SourceBadge,
   StatusBadge,
@@ -16,6 +20,7 @@ import { ProbeInspector } from "./InternalsView";
 
 export function RunDetailView({
   runId,
+  listed,
   questions,
   onBack,
   onCloneRun,
@@ -24,6 +29,7 @@ export function RunDetailView({
   onRefreshGlobal,
 }: {
   runId: string;
+  listed?: RunRecord;
   questions: Question[];
   onBack: () => void;
   onCloneRun: (run: RunRecord) => void;
@@ -31,96 +37,54 @@ export function RunDetailView({
   onOpenQuestion: (qid: string) => void;
   onRefreshGlobal: () => void;
 }) {
-  const [run, setRun] = useState<RunRecord | null>(null);
-  const [events, setEvents] = useState<RunEvent[]>([]);
-  const [selectedSnapIdx, setSelectedSnapIdx] = useState<number>(0);
-  const [loadError, setLoadError] = useState("");
-  const [cancelError, setCancelError] = useState<{ id: string; message: string } | null>(null);
-  const [reload, setReload] = useState(0);
+  const { run, setRun, error: loadError, retry } = useLiveRun(runId, listed, onRefreshGlobal);
+  const [selectedSnapIdx, setSelectedSnapIdx] = useState(0);
+  const [cancelError, setCancelError] = useState("");
+  const [cancelling, setCancelling] = useState(false);
+  const [showBackup, setShowBackup] = useState(false);
+  const [assignError, setAssignError] = useState("");
+  const [assigning, setAssigning] = useState(false);
 
-  useEffect(() => {
-    let alive = true;
-    let offset = 0;
-    let timer: ReturnType<typeof setTimeout>;
-    setRun(null);
-    setEvents([]);
-    setSelectedSnapIdx(0);
-    setLoadError("");
-    setCancelError(null);
-
-    async function poll() {
-      try {
-        const update = await api.pollEvents(runId, offset);
-        if (!alive) return;
-        offset = update.next_offset;
-        if (update.events.length) setEvents((prev) => [...prev, ...update.events]);
-        setRun((prev) => prev && ({
-          ...prev, status: update.status, summary: update.summary ?? prev.summary,
-        }));
-        if (!["queued", "running", "stalled"].includes(update.status.status)) {
-          const finalRun = await api.getRun(runId);
-          if (!alive) return;
-          setRun(finalRun);
-          setEvents(finalRun.events ?? []);
-          onRefreshGlobal();
-          return;
-        }
-      } catch {
-        // Resume from the last received offset after a transient connection failure.
-      }
-      if (alive) timer = setTimeout(poll, 400);
-    }
-
-    api.getRun(runId).then((record) => {
-      if (!alive) return;
-      setRun(record);
-      setEvents(record.events ?? []);
-      offset = record.next_offset ?? 0;
-      if (["queued", "running", "stalled"].includes(record.status.status)) timer = setTimeout(poll, 400);
-    }).catch((error: Error) => {
-      if (alive) setLoadError(error.message);
-    });
-
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [runId, reload]);
-
-  if (loadError) return <div className="note bad">{loadError}{" "}
-    <button className="btn sm" onClick={() => setReload((value) => value + 1)}>重试</button></div>;
+  if (loadError && !run) return <div role="alert" className="note bad">{loadError}{" "}
+    <button className="btn sm" onClick={retry}>重试</button></div>;
   if (!run || run.spec.id !== runId) {
     return <div className="card">加载运行记录 {runId}…</div>;
   }
 
-  const isRunning =
-    ["running", "queued", "stalled"].includes(run.status.status);
+  const events = run.events ?? [];
+  const isRunning = activeStatus(run.status.status);
 
   async function handleCancel() {
-    if (!run) return;
-    const id = run.spec.id;
-    setCancelError(null);
+    if (cancelling) return;
+    setCancelling(true);
+    setCancelError("");
     try {
-      const updated = await api.cancelRun(id);
-      setRun((prev) => (prev?.spec.id === id ? { ...prev, status: updated.status } : prev));
+      const updated = await api.cancelRun(runId);
+      setRun(prev => prev && ({ ...prev, status: updated.status }));
       onRefreshGlobal();
     } catch (error) {
-      setCancelError({ id, message: error instanceof Error ? error.message : String(error) });
+      setCancelError(error instanceof Error ? error.message : String(error));
+      setCancelling(false);
     }
   }
 
   async function handleAssignQuestion(qid: string) {
-    if (!run) return;
-    const res = await api.patchRun(run.spec.id, {
-      question_id: qid || null,
-    });
-    setRun((prev) => (prev ? { ...prev, meta: res.meta } : prev));
-    onRefreshGlobal();
+    setAssignError("");
+    setAssigning(true);
+    try {
+      const res = await api.patchRun(runId, { question_id: qid || null });
+      setRun(prev => prev && ({ ...prev, meta: res.meta }));
+      onRefreshGlobal();
+    } catch (error) {
+      setAssignError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setAssigning(false);
+    }
   }
 
   return (
     <div>
-      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 6 }}>
         <button className="btn sm" onClick={onBack}>
           ← 返回
         </button>
@@ -134,7 +98,7 @@ export function RunDetailView({
         <select
           value={run.meta.question_id || ""}
           onChange={(e) => handleAssignQuestion(e.target.value)}
-          title="关联到研究问题"
+          title="关联到研究问题" disabled={assigning}
         >
           <option value="">未关联问题</option>
           {questions.map((q) => (
@@ -151,14 +115,8 @@ export function RunDetailView({
             打开所属问题
           </button>
         )}
-        <a
-          className="btn sm"
-          href={api.getRunExportZipUrl(run.spec.id, true)}
-          download
-          title="导出包含冻结配置、事件流与快照产物的自包含实验包 (.zip)"
-        >
-          ↓ 导出 (.zip)
-        </a>
+        <button className="btn sm" onClick={() => setShowBackup(true)}>↓ 备份运行 (.zip)</button>
+        {showBackup && <RunBackupModal id={runId} onClose={() => setShowBackup(false)} />}
         <button
           className="btn sm"
           onClick={() => onStartSweep(run)}
@@ -170,25 +128,32 @@ export function RunDetailView({
           改一个条件重跑
         </button>
         {isRunning && (
-          <button className="btn sm danger" onClick={handleCancel}>
-            终止运行
+          <button className="btn sm danger" disabled={cancelling} onClick={handleCancel}>
+            {cancelling ? "等待运行停止…" : "终止运行"}
           </button>
         )}
       </div>
 
       <div className="sub">
-        创建于 {run.spec.created_at} · 配置已冻结只读（保存在 data/runs/{run.spec.id}/）
+        创建于 {run.spec.created_at}
+        {run.spec.origin_id && run.spec.origin_id !== runId && ` · 原编号 ${run.spec.origin_id}`}
+        {" "}· 配置已冻结只读（保存在 data/runs/{run.spec.id}/）
       </div>
 
+      {isRunning && run.status.progress_delayed && (
+        <div className="note info" role="status">工作进程仍在运行，正在等待新进展。</div>
+      )}
       {run.status.status === "stalled" && (
         <div className="note warn" style={{ marginBottom: 12 }}>
           {run.status.stall_reason || "长时间未收到心跳"}。已落盘的数据仍可正常查看；你可以继续等待，或点击右上角「终止运行」。
         </div>
       )}
-      {isRunning && cancelError?.id === runId && (
-        <div className="note warn" role="alert" style={{ marginBottom: 12 }}>{cancelError.message}</div>
+      {assignError && <div role="alert" className="note bad">{assignError}</div>}
+      {loadError && <div role="alert" className="note warn">连接中断，正在重试。{loadError}</div>}
+      {isRunning && cancelError && (
+        <div className="note warn" role="alert" style={{ marginBottom: 12 }}>{cancelError}</div>
       )}
-      {run.status.error && (
+      {run.status.error && run.status.status !== "cancelled" && (
         <div className="note bad" style={{ marginBottom: 12 }}>
           运行中断原因：{run.status.error}（中断前已写入事件流的数据全部保留在下方图表中）
         </div>
@@ -225,6 +190,8 @@ function TorchProbeRunBody({
   const stageEvents = events.filter(
     (e) => e.message || e.stage || e.type === "start" || e.type === "status" || e.type === "progress"
   );
+  const estimate = events.find(e => e.type === "capture_estimate");
+  const mib = (bytes?: number) => bytes == null ? "未知" : (bytes / 1024 ** 2).toFixed(2) + " MiB";
 
   if (isDone) {
     return (
@@ -258,11 +225,21 @@ function TorchProbeRunBody({
                   </td>
                 </tr>
                 <tr>
-                  <td>注意力与激活前向提取耗时 (probe_forward_s)</td>
+                  <td>探针前向耗时 (probe_forward_s)</td>
                   <td className="num">{fmtSec(run.summary?.probe_forward_s ?? run.summary?.timing?.probe_forward_s)}</td>
                   <td>
                     <SourceBadge source="pytorch" kind="inference" /> eager forward
                   </td>
+                </tr>
+                <tr>
+                  <td>张量采集耗时 (capture_s)</td>
+                  <td className="num">{fmtSec(run.summary?.capture_s ?? run.summary?.timing?.capture_s)}</td>
+                  <td className="mini">旧版未分项时留空</td>
+                </tr>
+                <tr>
+                  <td>张量文件大小</td>
+                  <td className="num">{mib(run.summary.tensor_bytes)}</td>
+                  <td className="mini">采集后磁盘占用</td>
                 </tr>
                 <tr>
                   <td>总耗时 (total_s)</td>
@@ -314,6 +291,9 @@ function TorchProbeRunBody({
             <StatusBadge status={run.status.status} />
           </span>
         </h3>
+        {estimate && <div className="mini">
+          预计额外张量占用 · 设备 {mib(estimate.device_bytes)} · 磁盘 {mib(estimate.tensor_bytes)}
+        </div>}
         <div className="gen" style={{ maxHeight: 360 }}>
           <div className="prompt">
             <b>输入提示词：</b>
@@ -598,11 +578,16 @@ function TorchRunBody({
           </div>
         </div>
         <div className="stat">
-          <div className="mini">梯度范数峰值</div>
+          <div className="mini">{gradientPeakLabel(run.summary)}</div>
           <div className="big" style={{ color: "#ff9f43" }}>
             {fmtNum(run.summary?.max_grad_norm, 2)}
           </div>
         </div>
+      </div>
+
+      <div className="sub">
+        {validationInfo(run)} · 最低训练损失在第 {run.summary.min_loss_step ?? "—"} 步 ·
+        最低验证损失在第 {run.summary.min_val_loss_step ?? "—"} 步 · 曲线仅含已记录点
       </div>
 
       <div className="grid g2">
